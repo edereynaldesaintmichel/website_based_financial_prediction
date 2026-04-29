@@ -323,6 +323,9 @@ def compute_reference_outputs(predictor, doc_cls, doc_rates, cls_budget, device)
     Returns dict: global_idx -> (D,) tensor on CPU, indexed in the order
     produced by form_doc_batches(..., shuffle=False).
     """
+    was_training = predictor.training
+    predictor.eval()
+
     batches = form_doc_batches(doc_cls, doc_rates, cls_budget, shuffle=False)
     references = {}
     global_idx = 0
@@ -339,6 +342,8 @@ def compute_reference_outputs(predictor, doc_cls, doc_rates, cls_budget, device)
             references[global_idx] = doc_emb[i]
             global_idx += 1
 
+    if was_training:
+        predictor.train()
     return references
 
 
@@ -441,12 +446,18 @@ def run_epoch(predictor, idx_to_rate, device, args, split,
 
             reg_loss = torch.tensor(0.0, device=device)
             if training and args.regularization and reference_outputs is not None:
-                doc_emb = out["doc_embedding"].float()
-                B = doc_emb.shape[0]
+                B = cls_tokens.shape[0]
                 ref_batch = torch.stack([
                     reference_outputs[doc_counter + i] for i in range(B)
                 ]).to(device)
-                reg_loss = nn.functional.mse_loss(doc_emb, ref_batch)
+                unwrapped.aggregator.eval()
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    per_pos_eval = unwrapped.aggregator(
+                        cls_tokens, padding_mask=attention_mask)
+                unwrapped.aggregator.train()
+                m = attention_mask.to(per_pos_eval.dtype).unsqueeze(-1)
+                doc_emb_eval = (per_pos_eval * m).sum(1) / m.sum(1).clamp(min=1)
+                reg_loss = nn.functional.mse_loss(doc_emb_eval.float(), ref_batch)
 
             loss = mse_loss + args.reg_lambda * reg_loss
 
