@@ -184,20 +184,35 @@ def build_company_map_unsplit(documents):
 
 # ── domain adaptation via linear regression ───────────────────────────────────
 
-def fit_linear_transform(X_source: np.ndarray, X_target: np.ndarray):
-    """Fit  X_source @ W + b ~ X_target  via least-squares.
+def fit_linear_transform(X_source: np.ndarray, X_target: np.ndarray,
+                         reg_lambda: float = 1e3):
+    """Fit  X_source @ W + b ~ X_target  with ridge penalty toward identity.
+
+    Solves:  min ||X W + b - Y||² + λ ||W - I||²_F
+    by substituting ΔW = W - I and solving the standard ridge problem
+    on the residual R = Y - X (what identity leaves unexplained).
 
     Returns (W, b) where W is (D, D) and b is (D,).
     """
     N, D = X_source.shape
-    # Augment with bias column
-    X_aug = np.hstack([X_source, np.ones((N, 1))])   # (N, D+1)
-    # Solve X_aug @ Wb = X_target  in the least-squares sense
-    Wb, residuals, rank, sv = np.linalg.lstsq(X_aug, X_target, rcond=None)
-    W = Wb[:D]        # (D, D)
-    b = Wb[D]         # (D,)
-    print(f"  Linear transform fit: {N} samples, rank={rank}, "
-          f"top-5 singular values: {sv[:5].round(2)}")
+    R = X_target - X_source  # residual under identity mapping
+
+    X_aug = np.hstack([X_source, np.ones((N, 1))])  # (N, D+1)
+    # Penalise ΔW but not bias
+    penalty = np.zeros(D + 1)
+    penalty[:D] = reg_lambda
+    A = X_aug.T @ X_aug + np.diag(penalty)           # (D+1, D+1)
+    B = X_aug.T @ R                                   # (D+1, D)
+    delta_Wb = np.linalg.solve(A, B)                  # (D+1, D)
+
+    W = np.eye(D) + delta_Wb[:D]
+    b = delta_Wb[D]
+
+    sv = np.linalg.svd(W, compute_uv=False)
+    delta_norm = np.linalg.norm(delta_Wb[:D], 'fro')
+    print(f"  Linear transform fit: {N} samples, λ={reg_lambda:.0e}")
+    print(f"  ||W - I||_F = {delta_norm:.4f}, "
+          f"top-5 singular values of W: {sv[:5].round(4)}")
     return W, b
 
 
@@ -343,7 +358,7 @@ def walk_forward_eval(args):
     # ── 8. Fit linear domain adaptation: 2021_emb -> 2018_emb ─────────────
     print(f"\nFitting linear transform (2021 emb -> 2018 emb) on {n_matched} "
           f"companies, D={D}...")
-    W, b = fit_linear_transform(X_2021, X_2018)
+    W, b = fit_linear_transform(X_2021, X_2018, reg_lambda=args.adapt_lambda)
 
     # Transform 2021 embeddings
     X_2021_adapted = apply_linear_transform(X_2021, W, b)
@@ -471,6 +486,8 @@ def main():
                         help="Max CLS tokens per batch for aggregator forward")
     parser.add_argument("--val-ratio", type=float, default=0.1,
                         help="Must match the val_ratio used during training")
+    parser.add_argument("--adapt-lambda", type=float, default=1e3,
+                        help="Ridge penalty toward identity for domain adaptation")
 
     args = parser.parse_args()
     walk_forward_eval(args)
