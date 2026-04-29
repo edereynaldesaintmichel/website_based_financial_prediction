@@ -313,38 +313,18 @@ def diagnose_embeddings(predictor, idx_to_rate, args, device, n_sample=1000):
 
 
 # ---------------------------------------------------------------------------
-# Regularization reference outputs
+# Frozen reference aggregator for regularization
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
-def compute_reference_outputs(predictor, doc_cls, doc_rates, cls_budget, device):
-    """Pre-compute aggregator (mean-pooled) outputs as regularization targets.
+import copy
 
-    Returns dict: global_idx -> (D,) tensor on CPU, indexed in the order
-    produced by form_doc_batches(..., shuffle=False).
-    """
-    was_training = predictor.training
-    predictor.eval()
-
-    batches = form_doc_batches(doc_cls, doc_rates, cls_budget, shuffle=False)
-    references = {}
-    global_idx = 0
-
-    for cls_tokens, attention_mask, _ in tqdm(batches, desc="  Reference outputs"):
-        cls_tokens = cls_tokens.to(device)
-        attention_mask = attention_mask.to(device)
-
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            out = predictor(cls_tokens, attention_mask=attention_mask)
-        doc_emb = out["doc_embedding"].float().cpu()
-
-        for i in range(doc_emb.shape[0]):
-            references[global_idx] = doc_emb[i]
-            global_idx += 1
-
-    if was_training:
-        predictor.train()
-    return references
+def build_reference_aggregator(aggregator, device):
+    """Deep-copy the aggregator, freeze it, and set to eval mode."""
+    ref = copy.deepcopy(aggregator)
+    ref.eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
+    return ref.to(device)
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +379,7 @@ def save_checkpoint(path, predictor, optimizer, scheduler, epoch, global_step,
 
 def run_epoch(predictor, idx_to_rate, device, args, split,
               optimizer=None, scheduler=None, epoch=0, global_step=0,
-              training=True, reference_outputs=None):
+              training=True, ref_aggregator=None):
     prefix = "Train" if training else "Val"
     cache_epoch = epoch % NUM_CACHED_EPOCHS
 
@@ -422,7 +402,6 @@ def run_epoch(predictor, idx_to_rate, device, args, split,
     total = {k: 0.0 for k in ma}
     n_batches = 0
     accum_count = 0
-    doc_counter = 0
 
     prev_grad = torch.is_grad_enabled()
     if not training:
@@ -445,19 +424,18 @@ def run_epoch(predictor, idx_to_rate, device, args, split,
             mse_loss = unwrapped.compute_loss(prediction, targets)
 
             reg_loss = torch.tensor(0.0, device=device)
-            if training and args.regularization and reference_outputs is not None:
-                B = cls_tokens.shape[0]
-                ref_batch = torch.stack([
-                    reference_outputs[doc_counter + i] for i in range(B)
-                ]).to(device)
+            if training and args.regularization and ref_aggregator is not None:
                 unwrapped.aggregator.eval()
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        ref_out = ref_aggregator(cls_tokens, padding_mask=attention_mask)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    per_pos_eval = unwrapped.aggregator(
-                        cls_tokens, padding_mask=attention_mask)
+                    cur_out = unwrapped.aggregator(cls_tokens, padding_mask=attention_mask)
                 unwrapped.aggregator.train()
-                m = attention_mask.to(per_pos_eval.dtype).unsqueeze(-1)
-                doc_emb_eval = (per_pos_eval * m).sum(1) / m.sum(1).clamp(min=1)
-                reg_loss = nn.functional.mse_loss(doc_emb_eval.float(), ref_batch)
+                m = attention_mask.to(cur_out.dtype).unsqueeze(-1)
+                ref_emb = (ref_out * m).sum(1) / m.sum(1).clamp(min=1)
+                cur_emb = (cur_out * m).sum(1) / m.sum(1).clamp(min=1)
+                reg_loss = nn.functional.mse_loss(cur_emb.float(), ref_emb.float())
 
             loss = mse_loss + args.reg_lambda * reg_loss
 
@@ -477,8 +455,6 @@ def run_epoch(predictor, idx_to_rate, device, args, split,
 
             with torch.no_grad():
                 batch_mae = (prediction - targets).abs().mean().item()
-
-            doc_counter += cls_tokens.shape[0]
 
             ma["loss"].append(loss.item())
             ma["mse"].append(mse_loss.item())
@@ -658,20 +634,14 @@ def train(args):
         print(f"  Resumed at epoch={start_epoch}, global_step={global_step}")
 
     # -----------------------------------------------------------
-    # Regularization reference (uses epoch 0 train cache)
+    # Frozen reference aggregator for regularization
     # -----------------------------------------------------------
-    reference_outputs = None
+    ref_aggregator = None
     if args.regularization and args.train_aggregator:
-        print("\nPre-computing reference aggregator outputs for regularization...")
-        ref_cache = load_cls_cache(args.output_dir, "train", 0)
-        ref_doc_cls, ref_doc_rates, _ = align_cache_with_rates(
-            ref_cache, train_idx_to_rate)
-        del ref_cache
-        reference_outputs = compute_reference_outputs(
-            unwrapped, ref_doc_cls, ref_doc_rates, args.cls_budget, device,
-        )
-        del ref_doc_cls, ref_doc_rates
-        print(f"  Computed {len(reference_outputs)} reference embeddings")
+        print("\nBuilding frozen reference aggregator for regularization...")
+        ref_aggregator = build_reference_aggregator(unwrapped.aggregator, device)
+        n_ref = sum(p.numel() for p in ref_aggregator.parameters()) / 1e6
+        print(f"  Frozen reference: {n_ref:.1f}M params")
 
     # -----------------------------------------------------------
     # Config print
@@ -709,7 +679,7 @@ def train(args):
             predictor, train_idx_to_rate, device, args, split="train",
             optimizer=optimizer, scheduler=scheduler,
             epoch=epoch, global_step=global_step,
-            training=True, reference_outputs=reference_outputs,
+            training=True, ref_aggregator=ref_aggregator,
         )
         t_train = time.time() - t0
         print(f"\n  Train: loss={train_metrics['loss']:.4f} "
