@@ -140,15 +140,79 @@ python mlm_training_pipeline/tag_numbers.py \
     -o training_data/processed/companies_house_markdown_tagged_2021
 ```
 
-### 5. Training with walk-forward evaluation
+### 5. Website statistics (Common Crawl / Wayback Machine)
 
-The existing `final_training_pipeline/train.py` already takes `--data` and
-`--growth-rates` as CLI args. Train on the 2018 fold:
+Fetch 2020–2021 snapshots of each company's website and compute structural
+statistics, then append a `## Website Statistics` table to each tagged filing.
+
+**Wayback-only approach** (no Athena CC query needed — Wayback covers most
+domains for a 2020–2021 window):
 
 ```bash
-python final_training_pipeline/train.py \
-    --data mlm_data/documents_base2018.pt \
-    --growth-rates final_training_pipeline/walk_forward_2021/growth_rates_2018_to_2021.json \
+cd common_crawl_pipeline
+
+# SEC 2021
+python fetch_html.py \
+    --input-dir ../SEC_pipeline/output/company_meta.json --sec \
+    --output-dir ../cc_data/raw_html_2021 \
+    --manifest /dev/null \
+    --date-from 20200101 --date-to 20211231
+
+# UK 2021
+python fetch_html.py \
+    --input-dir /Users/eloireynal/Downloads/json_50plus_employees \
+    --output-dir ../cc_data/raw_html_2021 \
+    --manifest /dev/null \
+    --date-from 20200101 --date-to 20211231
+
+# Parse HTML → stats
+python parse_html.py \
+    --input-dir ../cc_data/raw_html_2021 \
+    --markdown-dir ../cc_data/markdown_2021 \
+    --stats-dir ../cc_data/stats_2021
+
+# Append stats to tagged filings
+python append_website_stats.py \
+    --tagged-dir ../training_data/processed/SEC_10k_markdown_tagged_2021 \
+    --stats-dir ../cc_data/stats_2021 \
+    --company-meta ../SEC_pipeline/output/company_meta.json
+
+python append_website_stats.py \
+    --tagged-dir ../training_data/processed/companies_house_markdown_tagged_2021 \
+    --stats-dir ../cc_data/stats_2021 \
+    --company-json-dir /Users/eloireynal/Downloads/json_50plus_employees
+```
+
+### 6. Build tokenized datasets with embedded growth rates
+
+Growth rates are embedded directly in each document dict at tokenization
+time, so `train.py` no longer needs a separate `--growth-rates` JSON.
+
+```bash
+# 2018 train fold (includes Wikipedia regularization)
+python -m mlm_training_pipeline.prepare_dataset \
+    --input_dirs training_data/processed/SEC_10k_markdown_tagged \
+                 training_data/processed/companies_house_markdown_tagged \
+                 training_data/processed/wikipedia \
+    --growth_rates final_training_pipeline/walk_forward_2021/growth_rates_2018_to_2021.json \
+    --output mlm_data/documents.pt
+
+# 2021 validation fold (no Wikipedia)
+python -m mlm_training_pipeline.prepare_dataset \
+    --input_dirs training_data/processed/SEC_10k_markdown_tagged_2021 \
+                 training_data/processed/companies_house_markdown_tagged_2021 \
+    --growth_rates final_training_pipeline/walk_forward_2021/growth_rates_2021_to_2025.json \
+    --output mlm_data/documents_base2021.pt
+```
+
+### 7. Training with walk-forward evaluation
+
+Train on the 2018 fold:
+
+```bash
+python -m final_training_pipeline.train \
+    --data mlm_data/documents.pt \
+    --aggregator-checkpoint <aggregator_path> \
     --output-dir checkpoints/wf_2021_train
 ```
 

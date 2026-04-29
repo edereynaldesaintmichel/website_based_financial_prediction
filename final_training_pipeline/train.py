@@ -12,9 +12,9 @@ position of the document in the corresponding split of `documents.pt`, with
 the same `split_utils.split_documents` used by both pipelines.
 
 Pipeline:
-1. Load documents.pt + growth_rates.json, apply the same train/val split as
-   the aggregator pipeline, and build a {doc_idx -> growth_rate} table per
-   split (by extracting the company_id from each document's source_file).
+1. Load documents.pt (which already contains growth_rate per document), apply
+   the same train/val split as the aggregator pipeline, and build a
+   {doc_idx -> growth_rate} table per split.
 2. Each epoch: load (or download from HF) the epoch's CLS cache, align with
    growth rates, form batches, forward through GrowthPredictor.
 3. Train with MSE + optional aggregator-output regularization.
@@ -22,11 +22,9 @@ Pipeline:
 Usage:
     python -m final_training_pipeline.train \\
         --data mlm_data/documents.pt \\
-        --growth-rates growth_rates.json \\
         --aggregator-checkpoint checkpoints/cls_aggregator/checkpoint_epoch10/aggregator.pt
 """
 import argparse
-import json
 import math
 import os
 import random
@@ -52,21 +50,17 @@ NUM_CACHED_EPOCHS = 5  # matches cls_aggregator_training_pipeline default
 
 
 # ---------------------------------------------------------------------------
-# Company ID extraction (must match the cls_aggregator pipeline filtering)
+# Growth rate index
 # ---------------------------------------------------------------------------
 
-def extract_company_id(source_file):
-    """SEC: '1000045_2018-06-27.md' -> '1000045'
-    UK:  'Prod224_0052_00781277_20171231.md' -> '00781277'
-    Wiki: '000000_alabama.txt' -> None"""
-    if source_file.endswith('.txt'):
-        return None
-    if source_file.startswith('Prod'):
-        parts = source_file.split('_')
-        if len(parts) >= 4:
-            return parts[2]
-        return None
-    return source_file.split('_')[0]
+def build_idx_to_rate(split_docs):
+    """Map {doc_idx -> growth_rate} for docs with a valid (non-NaN) growth_rate."""
+    idx_to_rate = {}
+    for i, doc in enumerate(split_docs):
+        rate = doc.get("growth_rate", float("nan"))
+        if not math.isnan(rate):
+            idx_to_rate[i] = rate
+    return idx_to_rate
 
 
 # ---------------------------------------------------------------------------
@@ -160,18 +154,6 @@ def load_cls_cache(output_dir, split, epoch_idx):
 # Align cache with growth rates
 # ---------------------------------------------------------------------------
 
-def build_idx_to_rate(split_docs, growth_rates):
-    """Map {doc_idx (pos in split) -> growth_rate} for matched, non-wiki docs."""
-    idx_to_rate = {}
-    for i, doc in enumerate(split_docs):
-        cid = extract_company_id(doc["source_file"])
-        if cid is None:
-            continue
-        rate = growth_rates.get(cid)
-        if rate is None:
-            continue
-        idx_to_rate[i] = rate
-    return idx_to_rate
 
 
 def align_cache_with_rates(cls_cache, idx_to_rate):
@@ -577,18 +559,14 @@ def train(args):
     documents = torch.load(args.data, map_location="cpu", weights_only=False)
     print(f"  [TIMING] torch.load documents: {time.time() - t_section:.1f}s")
 
-    with open(args.growth_rates, "r") as f:
-        growth_rates = json.load(f)
-    print(f"  {len(growth_rates)} companies with growth rates")
-
     # Must reproduce the exact same split used by cls_aggregator_training_pipeline
     train_docs, val_docs = split_documents(documents, args.val_ratio)
     del documents
     print(f"  Split: {len(train_docs)} train docs, {len(val_docs)} val docs")
 
-    train_idx_to_rate = build_idx_to_rate(train_docs, growth_rates)
-    val_idx_to_rate = build_idx_to_rate(val_docs, growth_rates)
-    del growth_rates, train_docs, val_docs
+    train_idx_to_rate = build_idx_to_rate(train_docs)
+    val_idx_to_rate = build_idx_to_rate(val_docs)
+    del train_docs, val_docs
     print(f"  Rated: {len(train_idx_to_rate)} train, {len(val_idx_to_rate)} val")
 
     if not train_idx_to_rate:
@@ -708,6 +686,8 @@ def train(args):
     best_val_loss = float("inf")
     best_val_mae = float("inf")
 
+    last_ckpt_time = time.time()
+
     for epoch in range(start_epoch, args.epochs):
         print(f"\n{'='*70}")
         print(f"Epoch {epoch + 1}/{args.epochs}")
@@ -747,6 +727,15 @@ def train(args):
                                     epoch + 1, global_step,
                                     val_loss=val_loss, args=args, weights_only=False)
 
+        if not args.no_save:
+            elapsed_min = (time.time() - last_ckpt_time) / 60
+            if elapsed_min >= args.checkpoint_minutes:
+                latest_path = os.path.join(args.output_dir, "checkpoint_latest")
+                save_checkpoint(latest_path, predictor, optimizer, scheduler,
+                                epoch + 1, global_step, val_loss=val_loss,
+                                args=args, weights_only=False)
+                last_ckpt_time = time.time()
+
     if best_val_loss < float("inf"):
         print(f"\nBest val loss: {best_val_loss:.4f} (MAE={best_val_mae:.4f})")
     print("\nTraining complete.")
@@ -758,9 +747,7 @@ def main():
 
     # Data
     parser.add_argument("--data", required=True,
-                        help="Path to documents.pt (used only to align cache doc_idx with growth rates)")
-    parser.add_argument("--growth-rates", required=True,
-                        help="Path to growth_rates.json ({company_id: rate})")
+                        help="Path to documents.pt (contains growth_rate per document)")
     parser.add_argument("--val_ratio", type=float, default=0.1,
                         help="Must match the val_ratio used by cls_aggregator_training_pipeline")
 

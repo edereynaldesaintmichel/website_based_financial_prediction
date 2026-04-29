@@ -461,7 +461,7 @@ async def process_wayback_domain(
         records = await query_wayback_cdx_multi(session, domain)
 
     if not records:
-        logger.info("%s: not found in Wayback (2017–2018)", domain)
+        logger.info("%s: not found in Wayback (%s–%s)", domain, WB_DATE_FROM[:4], WB_DATE_TO[:4])
         return "not_found"
 
     fetched_pages = []
@@ -517,8 +517,22 @@ async def main() -> None:
         default=str(Path(__file__).resolve().parents[1] / "cc_data" / "raw_html"),
     )
     parser.add_argument("--concurrency-warc", type=int, default=10)
+    parser.add_argument(
+        "--date-from", default=None,
+        help="Wayback date-from override (YYYYMMDD). Default: use module constant.",
+    )
+    parser.add_argument(
+        "--date-to", default=None,
+        help="Wayback date-to override (YYYYMMDD). Default: use module constant.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+
+    global WB_DATE_FROM, WB_DATE_TO
+    if args.date_from:
+        WB_DATE_FROM = args.date_from
+    if args.date_to:
+        WB_DATE_TO = args.date_to
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -526,11 +540,11 @@ async def main() -> None:
     # ── 1. Load CC manifest ──────────────────────────────────────────────────
     manifest: dict[str, list[dict]] = {}
     manifest_path = Path(args.manifest)
-    if manifest_path.exists():
+    if manifest_path.exists() and manifest_path.stat().st_size > 2:
         manifest = json.loads(manifest_path.read_text())
         logger.info("Loaded manifest: %d CC domains", len(manifest))
     else:
-        logger.warning("Manifest not found at %s — all domains will use Wayback", args.manifest)
+        logger.warning("No CC manifest — all domains will use Wayback fallback")
 
     manifest_domains = set(manifest.keys())
 

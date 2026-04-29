@@ -13,6 +13,7 @@ Output: a single .pt file containing a list of dicts, one per document:
         "is_number_mask": BoolTensor  (S,),
         "number_values":  FloatTensor (S,),
         "seq_length":     int,
+        "growth_rate":    float (or NaN if unavailable),
     }
 
 Usage:
@@ -20,11 +21,15 @@ Usage:
         --input_dirs training_data/processed/SEC_10k_markdown_tagged \
                      training_data/processed/companies_house_markdown_tagged \
                      training_data/processed/wikipedia \
+        --growth_rates final_training_pipeline/walk_forward_2021/growth_rates_2018_to_2021.json \
         --output mlm_data/documents.pt
 """
 import argparse
+import json
+import math
 import multiprocessing as mp
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -38,6 +43,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from financial_bert import FinancialBertTokenizer
 
 MAX_LENGTH = 128_000  # generous ceiling; no real truncation expected
+
+
+def extract_company_id(filename):
+    """Extract company ID from a source filename.
+    SEC: '1000045_2018-06-27.md' -> '1000045'
+    UK:  'Prod224_0050_00331602_20170630.md' -> '00331602'
+    Wiki .txt files -> None"""
+    if filename.endswith('.txt'):
+        return None
+    m = re.search(r'_(\d{6,8})_\d{8}', filename)
+    if m:
+        return m.group(1)
+    m = re.match(r'^(\d+)_', filename)
+    return m.group(1) if m else None
+
+
+def lookup_growth_rate(filename, growth_rates):
+    if growth_rates is None:
+        return float('nan')
+    cid = extract_company_id(filename)
+    if cid is None:
+        return float('nan')
+    rate = growth_rates.get(cid)
+    return rate if rate is not None else float('nan')
+
 
 # -- Multiprocessing workers --------------------------------------------------
 
@@ -85,6 +115,8 @@ def main():
     parser = argparse.ArgumentParser(description="Tokenize whole documents for MLM training")
     parser.add_argument("--input_dirs", nargs="+", required=True,
                         help="Directories containing .md/.txt files")
+    parser.add_argument("--growth_rates", default=None,
+                        help="Path to JSON file: {company_id: float}")
     parser.add_argument("--output", default="mlm_data/documents.pt",
                         help="Output .pt file")
     parser.add_argument("--max_length", type=int, default=MAX_LENGTH,
@@ -93,6 +125,12 @@ def main():
     parser.add_argument("--num_workers", type=int, default=None,
                         help="Number of tokenization workers (default: cpu_count)")
     args = parser.parse_args()
+
+    growth_rates = None
+    if args.growth_rates:
+        with open(args.growth_rates, "r") as f:
+            growth_rates = json.load(f)
+        print(f"Loaded {len(growth_rates)} growth rates from {args.growth_rates}")
 
     # Collect all files
     all_files = []  # (full_path, source_file_name)
@@ -127,6 +165,7 @@ def main():
                 result["input_ids"] = torch.tensor(result["input_ids"], dtype=torch.int32)
                 result["is_number_mask"] = torch.tensor(result["is_number_mask"], dtype=torch.bool)
                 result["number_values"] = torch.tensor(result["number_values"], dtype=torch.float32)
+                result["growth_rate"] = lookup_growth_rate(result["source_file"], growth_rates)
                 documents.append(result)
                 total_tokens += result["seq_length"]
                 lengths.append(result["seq_length"])
@@ -144,6 +183,8 @@ def main():
     print(f"Total tokens: {total_tokens:,}")
     print(f"Lengths: min={lengths[0]}, median={lengths[len(lengths)//2]}, "
           f"max={lengths[-1]}, mean={total_tokens/len(documents):.0f}")
+    n_rated = sum(1 for d in documents if not math.isnan(d["growth_rate"]))
+    print(f"  Growth rates: {n_rated} valid, {len(documents) - n_rated} NaN")
 
     # Save
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)

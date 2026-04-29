@@ -1,69 +1,35 @@
 #!/usr/bin/env python3
 """
-Unified HTML -> Markdown pipeline using GLM-OCR SDK + vLLM.
+HTML → Markdown via GLM-OCR SDK.
 
-Converts HTML financial filings to clean markdown by rendering them
-to PDF (Playwright/Chromium), then using the GLM-OCR SDK for
-layout-aware OCR (PP-DocLayoutV3 → region-specific recognition).
-
-Two-phase-per-batch design to maximise GPU utilisation:
-  Phase A: Load PDFs + run layout detection on all pages (GPU: layout model only)
-  Phase B: Blast all cropped regions to vLLM at once   (GPU: vLLM only)
-No GPU contention — each phase owns the GPU exclusively.
-
-Output is a single .jsonl file where each line is:
-    {"stem": "<filename_without_ext>", "markdown": "<content>"}
-
-Lines are written progressively as batches complete, so the output is
-safe to inspect mid-run and the pipeline can resume from where it left off.
+1. HTML → PDF (Playwright)
+2. Start vLLM
+3. Feed each PDF through glmocr.Pipeline (layout + OCR end-to-end)
 
 Usage:
-    # 1. Run setup_companies_house_ocr.sh (starts vLLM, installs deps, downloads data)
-    #
-    # 2. Run the pipeline:
-    python3 convert.py <input_dir_or_zip> [options]
-
-    # Quick test on 5 files:
-    python3 convert.py raw_html.zip --limit 5
-
-Options:
-    --output FILE       Output .jsonl path (default: {input}_cleaned_up.jsonl)
-    --limit N           Process only first N files
-    --port N            vLLM server port (default: 8001)
-    --no-layout         Disable layout detection (faster but no table/formula handling)
+    python3 convert.py <input_dir_or_zip> [--limit 5] [--output out.jsonl]
 """
 
 import argparse
 import asyncio
 import json
 import os
-import shutil
 import socket
+import subprocess
 import sys
-import tempfile
 import time
 import zipfile
 from pathlib import Path
 
-import aiohttp
-
 from tqdm import tqdm
 
-sys.path.insert(0, str(Path(__file__).parent))
-
-
-# ──────────────────────────────────────────────────────────────
-# Phase 1: HTML → PDF via Playwright
-# ──────────────────────────────────────────────────────────────
 
 async def html_to_pdf_batch(html_paths: list[Path], pdf_dir: Path,
-                            browser_concurrency: int = 4) -> list[tuple[str, str]]:
-    """Convert HTML files to PDFs. Returns [(filename, status), ...]."""
+                            concurrency: int = 4) -> list[tuple[str, str]]:
     from playwright.async_api import async_playwright
 
     pdf_dir.mkdir(parents=True, exist_ok=True)
-    sem = asyncio.Semaphore(browser_concurrency)
-    results = []
+    sem = asyncio.Semaphore(concurrency)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch()
@@ -79,16 +45,11 @@ async def html_to_pdf_batch(html_paths: list[Path], pdf_dir: Path,
                     page = await browser.new_page()
                     await page.goto(
                         f"file://{html_path.resolve()}",
-                        wait_until="load",
-                        timeout=120_000,
+                        wait_until="load", timeout=120_000,
                     )
-                    tmp_path = pdf_path.with_suffix(f".pdf.tmp.{os.getpid()}.{id(html_path)}")
-                    await page.pdf(
-                        path=str(tmp_path),
-                        format="Letter",
-                        print_background=True,
-                    )
-                    os.replace(tmp_path, pdf_path)
+                    tmp = pdf_path.with_suffix(f".tmp.{os.getpid()}")
+                    await page.pdf(path=str(tmp), format="Letter", print_background=True)
+                    os.replace(tmp, pdf_path)
                     await page.close()
                     pbar.update(1)
                     return (html_path.name, "ok")
@@ -103,338 +64,105 @@ async def html_to_pdf_batch(html_paths: list[Path], pdf_dir: Path,
     return results
 
 
-def is_server_running(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=3):
-            return True
-    except OSError:
-        return False
-
-
-# ──────────────────────────────────────────────────────────────
-# Phase 2: Two-phase OCR (layout then vLLM, sequential per batch)
-# ──────────────────────────────────────────────────────────────
-
-async def run_ocr_two_phase(
-    pdf_files: list[Path],
-    jsonl_path: Path,
-    config_path: str,
-    port: int,
-    enable_layout: bool,
-    batch_size: int = 200,
-):
-    """Process PDFs in batches. Each batch: layout-detect all pages, then OCR all regions."""
+def run_pipeline(pdf_files: list[Path], jsonl_path: Path, config_path: str):
+    """Feed each PDF through glmocr.Pipeline (handles layout + OCR)."""
+    from glmocr import Pipeline
     from glmocr.config import load_config
-    from glmocr.dataloader import PageLoader
-    from glmocr.ocr_client import OCRClient
-    from glmocr.postprocess import ResultFormatter
-    from glmocr.utils.image_utils import crop_image_region
 
-    cfg = load_config(config_path)
-    pcfg = cfg.pipeline
+    cfg = load_config(config_path).pipeline
+    pipeline = Pipeline(cfg)
+    pipeline.start()
 
-    page_loader = PageLoader(pcfg.page_loader)
-    ocr_client = OCRClient(pcfg.ocr_api)
-    ocr_client._pool_maxsize = pcfg.max_workers
-    ocr_client.start()
+    existing: set[str] = set()
+    if jsonl_path.exists():
+        with jsonl_path.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        existing.add(json.loads(line)["stem"])
+                    except (json.JSONDecodeError, KeyError):
+                        pass
 
-    result_formatter = ResultFormatter(pcfg.result_formatter)
+    todo = [p for p in pdf_files if p.stem not in existing]
+    if not todo:
+        print("All files already OCR'd!")
+        pipeline.stop()
+        return 0, 0
 
-    layout_detector = None
-    if enable_layout:
-        from glmocr.layout import PPDocLayoutDetector
-        layout_detector = PPDocLayoutDetector(pcfg.layout)
-        layout_detector.start()
-
-    use_polygon = pcfg.layout.use_polygon if enable_layout else False
-
+    pbar = tqdm(total=len(todo), desc="OCR", unit="file")
     n_done = 0
     n_errors = 0
 
-    pbar = tqdm(total=len(pdf_files), desc="OCR", unit="file")
+    for pdf_path in todo:
+        try:
+            request_data = {
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "image_url",
+                        "image_url": {"url": f"file://{pdf_path.resolve()}"},
+                    }],
+                }]
+            }
 
-    try:
-        with jsonl_path.open("a", encoding="utf-8") as jsonl_fh:
-            for batch_start in range(0, len(pdf_files), batch_size):
-                batch = pdf_files[batch_start:batch_start + batch_size]
+            for result in pipeline.process(request_data):
+                md = result.markdown_result or ""
+                line = json.dumps(
+                    {"stem": pdf_path.stem, "markdown": md},
+                    ensure_ascii=False,
+                ) + "\n"
+                with jsonl_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
+                n_done += 1
+        except Exception as e:
+            tqdm.write(f"  ERROR {pdf_path.stem}: {e}")
+            n_errors += 1
+        pbar.update(1)
 
-                # ── Phase A: Load pages + layout detection ──────────────
-                unit_pages: dict[int, list] = {}
-                batch_sources = [f"file://{p.resolve()}" for p in batch]
-
-                all_pages = []
-                for page_img, unit_idx in page_loader.iter_pages_with_unit_indices(batch_sources):
-                    all_pages.append((unit_idx, page_img))
-
-                if enable_layout and layout_detector is not None:
-                    layout_batch_size = layout_detector.batch_size
-                    all_layouts = []
-
-                    for lb_start in range(0, len(all_pages), layout_batch_size):
-                        lb_end = lb_start + layout_batch_size
-                        lb_images = [img for _, img in all_pages[lb_start:lb_end]]
-                        layouts, _ = layout_detector.process(
-                            lb_images,
-                            save_visualization=False,
-                            global_start_idx=lb_start,
-                            use_polygon=use_polygon,
-                        )
-                        all_layouts.extend(layouts)
-
-                    for i, (unit_idx, page_img) in enumerate(all_pages):
-                        unit_pages.setdefault(unit_idx, []).append(
-                            (page_img, all_layouts[i])
-                        )
-                else:
-                    for unit_idx, page_img in all_pages:
-                        w, h = page_img.size
-                        fake_region = [{
-                            "bbox_2d": [0, 0, w, h],
-                            "task_type": "text",
-                            "label": "text",
-                            "index": 0,
-                        }]
-                        unit_pages.setdefault(unit_idx, []).append(
-                            (page_img, fake_region)
-                        )
-
-                # ── Crop all regions ───────────────────────────────────
-                ocr_tasks = []
-                skip_results = []
-
-                for unit_idx, pages in unit_pages.items():
-                    for page_local_idx, (page_img, layout_regions) in enumerate(pages):
-                        for region in layout_regions:
-                            task_type = region.get("task_type", "text")
-                            if task_type == "abandon":
-                                continue
-
-                            bbox = region.get("bbox_2d")
-                            polygon = region.get("polygon") if use_polygon else None
-                            try:
-                                cropped = crop_image_region(page_img, bbox, polygon)
-                            except Exception as e:
-                                tqdm.write(f"  Crop failed unit={unit_idx} bbox={bbox}: {e}")
-                                region["content"] = ""
-                                skip_results.append((unit_idx, page_local_idx, region, None))
-                                continue
-
-                            if task_type == "skip":
-                                region["content"] = None
-                                skip_results.append((unit_idx, page_local_idx, region, cropped))
-                                continue
-
-                            ocr_tasks.append((unit_idx, page_local_idx, region, cropped))
-
-                del all_pages
-                for unit_idx in unit_pages:
-                    unit_pages[unit_idx] = [(None, layout) for _, layout in unit_pages[unit_idx]]
-
-                # ── Phase B: Save images to disk, then blast vLLM ──────
-                tqdm.write(f"  Batch {batch_start//batch_size + 1}: "
-                           f"{len(ocr_tasks)} regions to OCR across "
-                           f"{len(unit_pages)} files")
-
-                results_by_unit: dict[int, dict[int, list]] = {}
-                for unit_idx, page_local_idx, region, cropped in skip_results:
-                    results_by_unit.setdefault(unit_idx, {}).setdefault(
-                        page_local_idx, []
-                    ).append(region)
-
-                region_dir = Path(tempfile.mkdtemp(prefix="ocr_regions_"))
-                prebuilt = []
-                encode_pbar = tqdm(
-                    total=len(ocr_tasks), desc="  Save", unit="region", leave=False
-                )
-                img_format = page_loader.image_format
-                for i, (unit_idx, page_local_idx, region, cropped) in enumerate(ocr_tasks):
-                    task_type = region.get("task_type", "text")
-                    prompt_text = ""
-                    if page_loader.task_prompt_mapping:
-                        prompt_text = page_loader.task_prompt_mapping.get(task_type, "")
-
-                    img_path = region_dir / f"r{i}.jpg"
-                    cropped.save(str(img_path), format=img_format)
-
-                    content = [
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"file://{img_path}"},
-                        },
-                    ]
-                    if prompt_text:
-                        content.append({"type": "text", "text": prompt_text})
-
-                    req = {
-                        "model": ocr_client.model or "glm-ocr",
-                        "messages": [{"role": "user", "content": content}],
-                        "max_tokens": page_loader.max_tokens,
-                        "temperature": page_loader.temperature,
-                        "top_p": page_loader.top_p,
-                        "top_k": page_loader.top_k,
-                        "repetition_penalty": page_loader.repetition_penalty,
-                    }
-                    serialized = json.dumps(req).encode("utf-8")
-                    prebuilt.append((unit_idx, page_local_idx, region, serialized))
-                    encode_pbar.update(1)
-                encode_pbar.close()
-
-                del ocr_tasks
-
-                # Blast all requests via aiohttp
-                api_url = ocr_client.api_url
-                api_headers = {"Content-Type": "application/json"}
-                if ocr_client.api_key:
-                    api_headers["Authorization"] = f"Bearer {ocr_client.api_key}"
-                api_headers.update(ocr_client.extra_headers)
-                api_timeout_s = ocr_client.request_timeout
-
-                async def _blast_vllm(tasks):
-                    connector = aiohttp.TCPConnector(limit=0, ssl=False)
-                    timeout = aiohttp.ClientTimeout(total=api_timeout_s)
-                    ocr_pbar = tqdm(
-                        total=len(tasks), desc="  vLLM", unit="region", leave=False
-                    )
-
-                    async with aiohttp.ClientSession(
-                        connector=connector, timeout=timeout
-                    ) as session:
-                        sem = asyncio.Semaphore(512)
-
-                        async def _do_one(unit_idx, page_local_idx, region, data_bytes):
-                            async with sem:
-                                try:
-                                    async with session.post(
-                                        api_url,
-                                        headers=api_headers,
-                                        data=data_bytes,
-                                    ) as resp:
-                                        if resp.status == 200:
-                                            result = await resp.json()
-                                            content = result["choices"][0]["message"]["content"]
-                                            region["content"] = content.strip() if content else ""
-                                        else:
-                                            region["content"] = None
-                                except Exception:
-                                    region["content"] = None
-                                ocr_pbar.update(1)
-                                return unit_idx, page_local_idx, region
-
-                        results = await asyncio.gather(
-                            *[_do_one(u, p, r, d) for u, p, r, d in tasks]
-                        )
-
-                    ocr_pbar.close()
-                    return results
-
-                try:
-                    ocr_results = await _blast_vllm(prebuilt)
-                finally:
-                    shutil.rmtree(region_dir, ignore_errors=True)
-
-                for unit_idx, page_local_idx, region in ocr_results:
-                    results_by_unit.setdefault(unit_idx, {}).setdefault(
-                        page_local_idx, []
-                    ).append(region)
-
-                # ── Phase C: Format results and write JSONL ─────────────
-                for unit_idx, pdf_path in enumerate(batch):
-                    stem = pdf_path.stem
-                    page_results = results_by_unit.get(unit_idx, {})
-
-                    if not page_results:
-                        n_errors += 1
-                        tqdm.write(f"  No results for {stem}")
-                        pbar.update(1)
-                        continue
-
-                    n_pages = len(unit_pages.get(unit_idx, []))
-                    grouped = []
-                    for page_local_idx in range(n_pages):
-                        regions = page_results.get(page_local_idx, [])
-                        grouped.append(regions)
-
-                    try:
-                        _, md_result, _ = result_formatter.process(
-                            grouped, cropped_images=None
-                        )
-                        jsonl_fh.write(
-                            json.dumps(
-                                {"stem": stem, "markdown": md_result},
-                                ensure_ascii=False,
-                            ) + "\n"
-                        )
-                        jsonl_fh.flush()
-                        n_done += 1
-                    except Exception as e:
-                        n_errors += 1
-                        tqdm.write(f"  FAILED {stem}: {e}")
-
-                    pbar.update(1)
-
-    finally:
-        pbar.close()
-        ocr_client.stop()
-        if layout_detector is not None:
-            layout_detector.stop()
-
+    pbar.close()
+    pipeline.stop()
     return n_done, n_errors
 
 
-# ──────────────────────────────────────────────────────────────
-# Main pipeline
-# ──────────────────────────────────────────────────────────────
-
 async def main():
-    parser = argparse.ArgumentParser(
-        description="Convert HTML filings to markdown via GLM-OCR"
-    )
-    parser.add_argument("input", help="Input directory or .zip of HTML files")
-    parser.add_argument("--output", help="Output .jsonl path (default: {input}_cleaned_up.jsonl)")
-    parser.add_argument("--limit", type=int, default=0, help="Process only first N files")
-    parser.add_argument("--port", type=int, default=8001, help="vLLM server port")
-    parser.add_argument("--no-layout", action="store_true",
-                        help="Disable layout detection (faster but worse tables)")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="HTML filings → markdown via GLM-OCR")
+    ap.add_argument("input", help="Input directory or .zip of HTML files")
+    ap.add_argument("--output", help="Output .jsonl path")
+    ap.add_argument("--limit", type=int, default=0, help="Process only first N files")
+    ap.add_argument("--port", type=int, default=8001, help="vLLM server port")
+    args = ap.parse_args()
 
     input_path = Path(args.input)
 
-    # ── Unzip if needed ──────────────────────────────────────
     if input_path.suffix == ".zip":
-        extract_dir = input_path.with_suffix("")
-        if not extract_dir.exists():
+        input_dir = input_path.with_suffix("")
+        if not input_dir.exists():
             print(f"Extracting {input_path} ...")
             with zipfile.ZipFile(input_path) as zf:
-                zf.extractall(extract_dir)
-        input_dir = extract_dir
+                zf.extractall(input_dir)
     else:
         input_dir = input_path
 
     if not input_dir.is_dir():
-        print(f"Error: {input_dir} is not a directory")
-        sys.exit(1)
+        sys.exit(f"Error: {input_dir} is not a directory")
 
-    # ── Discover HTML files ──────────────────────────────────
     html_files = sorted(
         f for f in input_dir.rglob("*.html")
         if not f.name.startswith("._")
     )
     if args.limit > 0:
         html_files = html_files[:args.limit]
-
     if not html_files:
-        print(f"No HTML files found in {input_dir}")
-        sys.exit(1)
+        sys.exit(f"No HTML files found in {input_dir}")
 
-    # ── Output JSONL path ─────────────────────────────────────
     if args.output:
         jsonl_path = Path(args.output)
     else:
-        name = input_dir.name.rstrip("/")
-        jsonl_path = input_dir.parent / f"{name}_cleaned_up.jsonl"
+        jsonl_path = input_dir.parent / f"{input_dir.name}_cleaned_up.jsonl"
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Skip already-processed files
     existing: set[str] = set()
     if jsonl_path.exists():
         with jsonl_path.open(encoding="utf-8") as fh:
@@ -447,24 +175,21 @@ async def main():
                         pass
 
     todo = [f for f in html_files if f.stem not in existing]
-
-    print(f"Input:  {input_dir}  ({len(html_files)} HTML files, {len(existing)} already done)")
+    print(f"Input:  {input_dir}  ({len(html_files)} HTML, {len(existing)} already done)")
     print(f"Output: {jsonl_path}")
 
     if not todo:
         print("All files already processed!")
         return
+    print(f"To process: {len(todo)}\n")
 
-    print(f"To process: {len(todo)} files\n")
-
-    # ── PDF cache ────────────────────────────────────────────
     pdf_dir = Path(os.environ.get("GLM_OCR_PDF_CACHE", "/workspace/pdf_cache"))
     pdf_dir.mkdir(parents=True, exist_ok=True)
-
+    config_path = str(Path(__file__).parent / "config.yaml")
     t0 = time.time()
 
-    # ── Phase 1: HTML → PDF ──────────────────────────────────
-    print("=== Phase 1: HTML → PDF (Playwright) ===")
+    # ── Step 1: HTML → PDF ──
+    print("=== Step 1: HTML → PDF ===")
     results = await html_to_pdf_batch(todo, pdf_dir)
     n_ok = sum(1 for _, s in results if s == "ok")
     n_skip = sum(1 for _, s in results if s == "skipped")
@@ -473,36 +198,66 @@ async def main():
     for name, err in errors[:10]:
         print(f"    {name}: {err}")
 
-    successful_stems = {
-        Path(n).stem for n, s in results if s in ("ok", "skipped")
-    }
-    pdf_files = sorted(
-        p for p in pdf_dir.glob("*.pdf") if p.stem in successful_stems
-    )
-
+    successful_stems = {Path(n).stem for n, s in results if s in ("ok", "skipped")}
+    pdf_files = sorted(p for p in pdf_dir.glob("*.pdf") if p.stem in successful_stems)
     if not pdf_files:
         print("No PDFs to process!")
         return
 
-    # ── Phase 2: Two-phase OCR ───────────────────────────────
-    enable_layout = not args.no_layout
-    mode = "layout-aware" if enable_layout else "OCR-only"
-    print(f"\n=== Phase 2: Two-phase OCR ({mode}, {len(pdf_files)} files) ===")
+    # ── Step 2: Start vLLM ──
+    vllm_proc = None
+    try:
+        with socket.create_connection(("127.0.0.1", args.port), timeout=2):
+            pass
+        print(f"\n=== Step 2: vLLM already running on port {args.port} ===")
+    except OSError:
+        print(f"\n=== Step 2: Starting vLLM on port {args.port} ===")
+        vllm_cmd = [
+            "vllm", "serve", "zai-org/GLM-OCR",
+            "--served-model-name", "glm-ocr",
+            "--port", str(args.port),
+            "--allowed-local-media-path", "/",
+            "--gpu-memory-utilization", "0.7",
+            "--max-num-seqs", "512",
+            "--enable-prefix-caching",
+            "--dtype", "bfloat16",
+            "--speculative-config", '{"method":"mtp","num_speculative_tokens":3}',
+        ]
+        vllm_log = open("vllm.log", "w")
+        vllm_proc = subprocess.Popen(vllm_cmd, stdout=vllm_log, stderr=vllm_log)
+        print(f"  vLLM started (PID {vllm_proc.pid}), logging to vllm.log")
 
-    if not is_server_running(args.port):
-        print(f"  ERROR: No vLLM server on port {args.port}. Run setup_companies_house_ocr.sh first.")
-        sys.exit(1)
-    print(f"  Using vLLM server on port {args.port}")
+        for i in range(1, 601):
+            if vllm_proc.poll() is not None:
+                sys.exit("  ERROR: vLLM exited. Check vllm.log")
+            try:
+                with socket.create_connection(("127.0.0.1", args.port), timeout=2):
+                    pass
+                print(f"  vLLM ready ({i}s)")
+                break
+            except OSError:
+                if i % 30 == 0:
+                    print(f"  Still waiting... ({i}s)")
+                time.sleep(1)
+        else:
+            sys.exit("  ERROR: vLLM timeout after 10min")
 
-    config_path = str(Path(__file__).parent / "config.yaml")
+        import urllib.request
+        for i in range(1, 121):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=2)
+                print(f"  Health check passed ({i}s after port open)")
+                break
+            except Exception:
+                if i % 10 == 0:
+                    print(f"  Waiting for health endpoint... ({i}s)")
+                time.sleep(1)
+        else:
+            sys.exit("  ERROR: vLLM health check timeout after 2min")
 
-    n_done, n_errors = await run_ocr_two_phase(
-        pdf_files=pdf_files,
-        jsonl_path=jsonl_path,
-        config_path=config_path,
-        port=args.port,
-        enable_layout=enable_layout,
-    )
+    # ── Step 3: OCR via Pipeline ──
+    print(f"\n=== Step 3: OCR ({len(pdf_files)} files) ===")
+    n_done, n_errors = run_pipeline(pdf_files, jsonl_path, config_path)
 
     elapsed = time.time() - t0
     size_mb = jsonl_path.stat().st_size / 1024 / 1024

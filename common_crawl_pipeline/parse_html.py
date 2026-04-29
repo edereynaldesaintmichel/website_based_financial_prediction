@@ -332,8 +332,12 @@ def compute_stats(html: str) -> dict:
             internal_link_count += 1
         elif href.startswith("/"):
             internal_link_count += 1
-        elif base_domain and base_domain in urlparse(href).netloc:
-            internal_link_count += 1
+        elif base_domain:
+            try:
+                if base_domain in urlparse(href).netloc:
+                    internal_link_count += 1
+            except ValueError:
+                pass
     internal_link_ratio = (
         internal_link_count / total_link_count if total_link_count > 0 else None
     )
