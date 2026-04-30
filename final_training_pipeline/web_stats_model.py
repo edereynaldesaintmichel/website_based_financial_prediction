@@ -23,12 +23,7 @@ class WebStatsPredictor(nn.Module):
     def __init__(self, encoder_model: T5StyleModel, hidden_size: int = 768):
         super().__init__()
         self.encoder_model = encoder_model
-        self.head = nn.Sequential(
-            nn.Dropout(0.2),
-            nn.Linear(hidden_size, hidden_size * 2),
-            nn.GELU(),
-            nn.Linear(hidden_size * 2, 1),
-        )
+        self.head = build_head(hidden_size)
 
     @torch.no_grad()
     def encode(self, input_ids, is_number_mask, number_values, attention_mask):
@@ -52,6 +47,16 @@ class WebStatsPredictor(nn.Module):
 
     def compute_loss(self, prediction, targets):
         return F.mse_loss(prediction, targets)
+
+
+def build_head(hidden_size=768):
+    """Build the regression head (must match WebStatsPredictor.__init__)."""
+    return nn.Sequential(
+        nn.Dropout(0.2),
+        nn.Linear(hidden_size, 128),
+        nn.GELU(),
+        nn.Linear(128, 1),
+    )
 
 
 def load_encoder(checkpoint_path, device):
