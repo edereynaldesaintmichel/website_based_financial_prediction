@@ -18,8 +18,6 @@ import os
 import random
 import sys
 import time
-from collections import deque
-
 import torch
 import torch.nn as nn
 from tqdm import tqdm
@@ -111,8 +109,8 @@ def build_web_stats_dataset(split_docs, cls_id, sep_id):
 # Batching
 # ---------------------------------------------------------------------------
 
-def form_batches(items, token_budget, shuffle=True):
-    """Pack items into batches respecting token budget."""
+def form_encoding_batches(items, token_budget):
+    """Pack items into batches respecting token budget (deterministic, sorted by length)."""
     sorted_items = sorted(range(len(items)), key=lambda i: items[i][0]["seq_length"])
 
     batch_indices = []
@@ -132,9 +130,6 @@ def form_batches(items, token_budget, shuffle=True):
     if current:
         batch_indices.append(current)
 
-    if shuffle:
-        random.shuffle(batch_indices)
-
     token_info = get_token_info(PRETRAINED_ID)
     pad_id = token_info["pad_id"]
 
@@ -146,6 +141,26 @@ def form_batches(items, token_budget, shuffle=True):
         targets = torch.tensor(rates, dtype=torch.float32)
         batches.append((input_ids, is_number_mask, number_values, attention_mask, targets))
     return batches
+
+
+@torch.no_grad()
+def encode_dataset(predictor, items, token_budget, device):
+    """Run frozen encoder once over all items, return list of (cls_embedding, growth_rate)."""
+    batches = form_encoding_batches(items, token_budget)
+    all_embs = []
+    all_rates = []
+    for input_ids, is_number_mask, number_values, attention_mask, targets in tqdm(
+            batches, desc="  Encoding", unit="batch"):
+        input_ids = input_ids.to(device)
+        is_number_mask = is_number_mask.to(device)
+        number_values = number_values.to(device)
+        attention_mask = attention_mask.to(device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            cls_emb = predictor.encode(input_ids, is_number_mask, number_values,
+                                       attention_mask)
+        all_embs.append(cls_emb.cpu())
+        all_rates.append(targets)
+    return torch.cat(all_embs, dim=0), torch.cat(all_rates, dim=0)
 
 
 # ---------------------------------------------------------------------------
@@ -167,13 +182,13 @@ def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps, num_training_st
 # Checkpoint
 # ---------------------------------------------------------------------------
 
-def save_checkpoint(path, predictor, optimizer, scheduler, epoch, global_step,
+def save_checkpoint(path, head, optimizer, scheduler, epoch, global_step,
                     val_loss=None, args=None):
     os.makedirs(path, exist_ok=True)
     state = {
         "epoch": epoch,
         "global_step": global_step,
-        "head_state_dict": predictor.head.state_dict(),
+        "head_state_dict": head.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
     }
@@ -189,20 +204,21 @@ def save_checkpoint(path, predictor, optimizer, scheduler, epoch, global_step,
 # Epoch
 # ---------------------------------------------------------------------------
 
-def run_epoch(predictor, dataset, device, args, training=True,
-              optimizer=None, scheduler=None, epoch=0, global_step=0):
+def run_epoch(head, embeddings, targets, device, args, batch_size=256,
+              training=True, optimizer=None, scheduler=None, epoch=0,
+              global_step=0):
     prefix = "Train" if training else "Val"
-
-    batches = form_batches(dataset, args.token_budget, shuffle=training)
+    N = len(embeddings)
 
     if training:
-        predictor.head.train()
+        head.train()
+        perm = torch.randperm(N)
     else:
-        predictor.eval()
+        head.eval()
+        perm = torch.arange(N)
 
-    MA_WINDOW = 100
-    ma = {k: deque(maxlen=MA_WINDOW) for k in ("loss", "mae")}
-    total = {k: 0.0 for k in ma}
+    total_loss = 0.0
+    total_mae = 0.0
     n_batches = 0
 
     prev_grad = torch.is_grad_enabled()
@@ -212,56 +228,44 @@ def run_epoch(predictor, dataset, device, args, training=True,
         optimizer.zero_grad()
 
     try:
-        pbar = tqdm(batches, desc=f"  {prefix} epoch {epoch+1}", unit="batch")
-        for batch_idx, (input_ids, is_number_mask, number_values, attention_mask, targets) in enumerate(pbar):
-            input_ids = input_ids.to(device)
-            is_number_mask = is_number_mask.to(device)
-            number_values = number_values.to(device)
-            attention_mask = attention_mask.to(device)
-            targets = targets.to(device)
+        n_full = (N + batch_size - 1) // batch_size
+        pbar = tqdm(range(0, N, batch_size), desc=f"  {prefix} epoch {epoch+1}",
+                     unit="batch", total=n_full)
+        for batch_idx, start in enumerate(pbar):
+            idx = perm[start:start + batch_size]
+            emb = embeddings[idx].to(device)
+            tgt = targets[idx].to(device)
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = predictor(input_ids, is_number_mask, number_values,
-                                attention_mask)
-                prediction = out["prediction"].float()
-
-            loss = predictor.compute_loss(prediction, targets)
+            prediction = head(emb).squeeze(-1)
+            loss = nn.functional.mse_loss(prediction, tgt)
 
             if training:
                 (loss / args.grad_accum_steps).backward()
-
                 if (batch_idx + 1) % args.grad_accum_steps == 0:
-                    nn.utils.clip_grad_norm_(
-                        predictor.head.parameters(), args.max_grad_norm)
+                    nn.utils.clip_grad_norm_(head.parameters(), args.max_grad_norm)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad()
                     global_step += 1
 
             with torch.no_grad():
-                batch_mae = (prediction - targets).abs().mean().item()
+                batch_mae = (prediction - tgt).abs().mean().item()
 
-            ma["loss"].append(loss.item())
-            ma["mae"].append(batch_mae)
-            for k in total:
-                total[k] += ma[k][-1]
+            total_loss += loss.item()
+            total_mae += batch_mae
             n_batches += 1
 
-            def _ma_avg(d):
-                return sum(d) / len(d) if d else float("nan")
-
-            if n_batches % 10 == 0 or batch_idx == len(batches) - 1:
+            if n_batches % 10 == 0 or start + batch_size >= N:
                 postfix = dict(
-                    loss=f"{_ma_avg(ma['loss']):.4f}",
-                    mae=f"{_ma_avg(ma['mae']):.4f}",
+                    loss=f"{total_loss / n_batches:.4f}",
+                    mae=f"{total_mae / n_batches:.4f}",
                 )
                 if training and scheduler is not None:
                     postfix["lr"] = f"{scheduler.get_last_lr()[0]:.2e}"
                 pbar.set_postfix(postfix)
 
         if training and (batch_idx + 1) % args.grad_accum_steps != 0:
-            nn.utils.clip_grad_norm_(
-                predictor.head.parameters(), args.max_grad_norm)
+            nn.utils.clip_grad_norm_(head.parameters(), args.max_grad_norm)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
@@ -271,7 +275,7 @@ def run_epoch(predictor, dataset, device, args, training=True,
         torch.set_grad_enabled(prev_grad)
 
     n = max(n_batches, 1)
-    metrics = {k: total[k] / n for k in total}
+    metrics = {"loss": total_loss / n, "mae": total_mae / n}
     return metrics, global_step
 
 
@@ -312,29 +316,50 @@ def train(args):
         print("ERROR: No training documents with website statistics.")
         return
 
-    # --- Model ---
+    # --- Encoder: run once to cache CLS embeddings, then free ---
     print("\nBuilding WebStatsPredictor...")
     predictor = build_web_stats_predictor(args.encoder_checkpoint, device)
     predictor = predictor.to(device)
 
+    print("\nEncoding train set (one-time)...")
+    t0 = time.time()
+    train_embs, train_targets = encode_dataset(
+        predictor, train_dataset, args.token_budget, device)
+    print(f"  {len(train_embs)} embeddings, {time.time() - t0:.1f}s")
+
+    val_embs, val_targets = None, None
+    if val_dataset:
+        print("Encoding val set (one-time)...")
+        t0 = time.time()
+        val_embs, val_targets = encode_dataset(
+            predictor, val_dataset, args.token_budget, device)
+        print(f"  {len(val_embs)} embeddings, {time.time() - t0:.1f}s")
+
+    del train_dataset, val_dataset
+    del predictor.encoder_model
+    torch.cuda.empty_cache()
+    head = predictor.head
+    print("Encoder freed — training head only on cached embeddings.\n")
+
     # --- Optimizer ---
+    batch_size = 256
+    steps_per_epoch = max(1, (len(train_embs) + batch_size - 1) // batch_size
+                          // args.grad_accum_steps)
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = int(total_steps * args.warmup_ratio)
+
     optimizer = torch.optim.AdamW(
-        predictor.head.parameters(),
+        head.parameters(),
         lr=args.lr,
         betas=(0.9, 0.98),
         eps=1e-6,
         weight_decay=args.weight_decay,
     )
-
-    n_batches_est = len(form_batches(train_dataset, args.token_budget, shuffle=False))
-    steps_per_epoch = max(1, n_batches_est // args.grad_accum_steps)
-    total_steps = steps_per_epoch * args.epochs
-    warmup_steps = int(total_steps * args.warmup_ratio)
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
-    print(f"\nTraining: {args.epochs} epochs, ~{steps_per_epoch} steps/epoch, "
+    print(f"Training: {args.epochs} epochs, ~{steps_per_epoch} steps/epoch, "
           f"~{total_steps} total steps")
-    print(f"token_budget: {args.token_budget}, grad_accum: {args.grad_accum_steps}")
+    print(f"batch_size: {batch_size}, grad_accum: {args.grad_accum_steps}")
     print(f"LR: {args.lr}, warmup: {warmup_steps} steps\n")
 
     # --- Training loop ---
@@ -348,31 +373,32 @@ def train(args):
 
         t0 = time.time()
         train_metrics, global_step = run_epoch(
-            predictor, train_dataset, device, args,
-            training=True, optimizer=optimizer, scheduler=scheduler,
+            head, train_embs, train_targets, device, args,
+            batch_size=batch_size, training=True,
+            optimizer=optimizer, scheduler=scheduler,
             epoch=epoch, global_step=0,
         )
         t_train = time.time() - t0
         print(f"\n  Train: loss={train_metrics['loss']:.4f} "
-              f"mae={train_metrics['mae']:.4f} [{t_train:.0f}s]")
+              f"mae={train_metrics['mae']:.4f} [{t_train:.1f}s]")
 
-        if val_dataset:
+        if val_embs is not None:
             t0 = time.time()
             val_metrics, _ = run_epoch(
-                predictor, val_dataset, device, args,
-                training=False, epoch=epoch,
+                head, val_embs, val_targets, device, args,
+                batch_size=batch_size, training=False, epoch=epoch,
             )
             t_val = time.time() - t0
             val_loss = val_metrics["loss"]
             print(f"  Val:   loss={val_loss:.4f} "
-                  f"mae={val_metrics['mae']:.4f} [{t_val:.0f}s]")
+                  f"mae={val_metrics['mae']:.4f} [{t_val:.1f}s]")
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
                 best_val_mae = val_metrics["mae"]
                 if not args.no_save:
                     save_checkpoint(
                         os.path.join(args.output_dir, "checkpoint_best"),
-                        predictor, optimizer, scheduler,
+                        head, optimizer, scheduler,
                         epoch + 1, global_step, val_loss=val_loss, args=args)
 
     if best_val_loss < float("inf"):
