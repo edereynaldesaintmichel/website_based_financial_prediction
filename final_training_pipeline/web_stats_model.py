@@ -53,9 +53,9 @@ def build_head(hidden_size=768):
     """Build the regression head (must match WebStatsPredictor.__init__)."""
     return nn.Sequential(
         nn.Dropout(0.2),
-        nn.Linear(hidden_size, 128),
+        nn.Linear(hidden_size, 4),
         nn.GELU(),
-        nn.Linear(128, 1),
+        nn.Linear(4, 1),
     )
 
 
