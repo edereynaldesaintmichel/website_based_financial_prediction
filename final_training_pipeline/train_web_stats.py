@@ -42,11 +42,12 @@ WEB_STATS_MARKER = [817, 25729, 23363]
 
 def find_marker(input_ids, marker):
     """Find start index of marker subsequence in input_ids tensor. Returns -1 if not found."""
-    n = len(marker)
-    for i in range(len(input_ids) - n + 1):
-        if input_ids[i:i + n].tolist() == marker:
-            return i
-    return -1
+    marker_t = torch.tensor(marker, dtype=input_ids.dtype)
+    windows = input_ids.unfold(0, len(marker), 1)
+    matches = (windows == marker_t).all(dim=1).nonzero(as_tuple=False)
+    if len(matches) == 0:
+        return -1
+    return matches[0].item()
 
 
 def extract_web_stats_chunk(doc, marker_start, cls_id, sep_id):
