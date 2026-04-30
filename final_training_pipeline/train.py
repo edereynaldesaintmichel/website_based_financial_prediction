@@ -616,6 +616,17 @@ def train(args):
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
     # -----------------------------------------------------------
+    # Frozen reference aggregator for regularization
+    # (must be built before resume so it always uses the original weights)
+    # -----------------------------------------------------------
+    ref_aggregator = None
+    if args.regularization and args.train_aggregator:
+        print("\nBuilding frozen reference aggregator for regularization...")
+        ref_aggregator = build_reference_aggregator(unwrapped.aggregator, device)
+        n_ref = sum(p.numel() for p in ref_aggregator.parameters()) / 1e6
+        print(f"  Frozen reference: {n_ref:.1f}M params")
+
+    # -----------------------------------------------------------
     # Resume
     # -----------------------------------------------------------
     start_epoch = 0
@@ -632,16 +643,6 @@ def train(args):
         start_epoch = ckpt["epoch"]
         global_step = ckpt["global_step"]
         print(f"  Resumed at epoch={start_epoch}, global_step={global_step}")
-
-    # -----------------------------------------------------------
-    # Frozen reference aggregator for regularization
-    # -----------------------------------------------------------
-    ref_aggregator = None
-    if args.regularization and args.train_aggregator:
-        print("\nBuilding frozen reference aggregator for regularization...")
-        ref_aggregator = build_reference_aggregator(unwrapped.aggregator, device)
-        n_ref = sum(p.numel() for p in ref_aggregator.parameters()) / 1e6
-        print(f"  Frozen reference: {n_ref:.1f}M params")
 
     # -----------------------------------------------------------
     # Config print
