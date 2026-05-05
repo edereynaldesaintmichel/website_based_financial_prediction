@@ -83,7 +83,8 @@ centroid term). No decoder, no aggregator — just the encoder.
    - `--lr 3e-4` (default) — AdamW LR for 1D params (norms, biases).
    - `--centroid_lambda 0.5` — weight for same-doc centroid MSE.
    - `--sigreg_lambda 1.0` — weight for SIGReg anti-collapse.
-   - `--encoder_dropout 0.1` — dropout for augmentation views.
+   - `--encoder_dropout 0.3` — dropout for augmentation views.
+   - `--mask_prob 0.15` — probability of zeroing token embeddings (independent per view).
    - `--epochs 5` (default).
 
 6. **Retrieve the checkpoint** after training:

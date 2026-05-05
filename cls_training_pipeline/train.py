@@ -87,13 +87,22 @@ def enable_encoder_dropout(model, dropout_prob=0.1):
 
 
 def get_cls_embeddings(model, input_ids, number_values, is_number_mask,
-                       attention_mask):
+                       attention_mask, mask_prob=0.0):
     """Forward pass through the encoder, return CLS hidden states (B, D)."""
     text_embeds = model._get_embedding_layer()(input_ids)
     num_embeds = model.number_embedder(number_values)
     D = model.config.hidden_size
     mask = is_number_mask.unsqueeze(-1).expand(-1, -1, D).bool()
     embeds = torch.where(mask, num_embeds, text_embeds)
+
+    if mask_prob > 0.0 and model.training:
+        B, L = input_ids.shape
+        token_mask = torch.rand(B, L, device=embeds.device) < mask_prob
+        # Never mask position 0 (CLS) or padding positions
+        token_mask[:, 0] = False
+        token_mask = token_mask & (attention_mask == 1)
+        embeds = embeds * (~token_mask).unsqueeze(-1)
+
     out = model.modernbert(inputs_embeds=embeds, attention_mask=attention_mask)
     return out.last_hidden_state[:, 0, :]
 
@@ -248,12 +257,13 @@ def run_epoch(model, documents, device, tok_info, args,
                 dtype=torch.long, device=device,
             )
 
-            # Two forward passes with different dropout masks
+            # Two forward passes with different dropout + token masks
+            mp = args.mask_prob if training else 0.0
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 cls_a = get_cls_embeddings(
-                    model, ids, num_vals, num_mask, attn_mask)
+                    model, ids, num_vals, num_mask, attn_mask, mask_prob=mp)
                 cls_b = get_cls_embeddings(
-                    model, ids, num_vals, num_mask, attn_mask)
+                    model, ids, num_vals, num_mask, attn_mask, mask_prob=mp)
             cls_a = cls_a.float()
             cls_b = cls_b.float()
 
@@ -379,7 +389,8 @@ def main():
                         help="Weight for same-doc centroid MSE.")
     parser.add_argument("--sigreg_lambda", type=float, default=0.1,
                         help="Weight for SIGReg anti-collapse.")
-    parser.add_argument("--encoder_dropout", type=float, default=0.1)
+    parser.add_argument("--encoder_dropout", type=float, default=0.3)
+    parser.add_argument("--mask_prob", type=float, default=0.15)
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--compile", action="store_true")
@@ -406,7 +417,7 @@ def main():
     print(f"\nLoading encoder from {args.encoder_checkpoint}...")
     model = load_encoder(args.encoder_checkpoint, device)
     enable_encoder_dropout(model, args.encoder_dropout)
-    print(f"  Encoder dropout: {args.encoder_dropout}")
+    print(f"  Encoder dropout: {args.encoder_dropout}, mask_prob: {args.mask_prob}")
 
     # Drop heads not needed for CLS training — saves memory and avoids
     # wasting optimizer state on unused parameters.
