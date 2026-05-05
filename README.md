@@ -1,6 +1,8 @@
 # Financial Growth Prediction from Unstructured Data
 
-Predicting 5-year revenue growth of companies from unstructured data — full-text financial filings (SEC 10-K, UK Companies House) and website statistics — using a multi-stage NLP pipeline built on a numerically-augmented ModernBERT.
+(Failing at) Predicting 5-year revenue growth of companies from unstructured data — full-text financial filings (SEC 10-K, UK Companies House) and website statistics — using a multi-stage NLP pipeline built on a numerically-augmented ModernBERT.
+
+Spent 9 months trying to solve an unsolvable problem. It has been a lot of fun,  and I've learned a lot.
 
 ## Results
 
@@ -13,6 +15,8 @@ Predicting 5-year revenue growth of companies from unstructured data — full-te
 | Growth prediction (walk-forward) | No generalization to unseen periods | Failed |
 
 The final walk-forward failure suggests that company-level growth rates are dominated by macroeconomic regime shifts (2018–2021 vs. 2021–2025 growth are uncorrelated across companies), rather than stable "company quality" signals extractable from filings.
+
+A lot more data is needed to confirm these findings across periods.
 
 ## Architecture
 
@@ -59,7 +63,7 @@ Raw financial filings (HTML)
 - **Number encoding:** Numbers in text are tagged and converted to log-magnitude (base 10, range [-12, +12]), mapped to 128 discrete bins. Each bin has its own learned embedding vector; the final number embedding is a linear interpolation between the two nearest bin embeddings (weighted by fractional bin position).
 - **Number head:** Predicts magnitude via gated projection with soft-label cross-entropy loss (see [loss floor note](#number-loss-floor)).
 - **Table-aware tokenization:** Parses HTML tables into grid structure with tab/newline delimiters. Handles colspan/rowspan. Validated that standard RoPE encodes tabular structure without additional 2D positional embeddings.
-- **Validated on synthetic arithmetic:** The number encoder/head achieves predictions within 10% error after 30 minutes of L4 training on a synthetic dataset (add/subtract/multiply/divide).
+- **Pre-Validated on synthetic arithmetic:** The number encoder/head achieves predictions within 10% error after 30 minutes of L4 training on a synthetic dataset (add/subtract/multiply/divide).
 
 ### T5-style CLS Training (`t5_style_training_pipeline/`)
 
@@ -105,8 +109,8 @@ Raw financial filings (HTML)
 
 - **US public companies:** SEC 10-K annual filings (EDGAR), with growth rates computed from market data. The raw HTML is heavily sanitized using custom JavaScript (table normalization, boilerplate removal, structural cleanup).
 - **UK private companies:** Companies House full-text filings, with growth rates from reported financials. The HTML from Companies House is fucked beyond reasonable repair, so all filings were OCR'd using GLM-OCR on an RTX 5090.
-- **Website statistics:** 53 features per domain (DOM depth, table count, script size, meta tags, etc.) extracted from Common Crawl snapshots aligned to filing dates.
-- **Wikipedia:** Used as a regularization corpus during MLM training to prevent catastrophic forgetting of general language.
+- **Website statistics:** 53 features per domain (DOM depth, table count, script size, meta tags, etc.) extracted from Common Crawl/Wayback Machine snapshots close to the filing dates.
+- **Wikipedia:** Used as a regularization corpus during MLM training to prevent catastrophic forgetting.
 
 ## Negative Results & Lessons Learned
 
@@ -140,4 +144,4 @@ source env/bin/activate
 pip install -r requirements.txt
 ```
 
-Requires PyTorch with CUDA support. Training was performed on Vast.ai across B200, H100, RTX 6000 Pro Blackwell, and RTX 5090 GPUs (~$300 total compute). Preliminary number encoder validation used an L4.
+Training was performed on Vast.ai across B200, H100, RTX 6000 Pro Blackwell, and RTX 5090 GPUs (~$300 total compute). Preliminary number encoder validation used an L4.
