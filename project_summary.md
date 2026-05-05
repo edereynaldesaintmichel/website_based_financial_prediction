@@ -1,0 +1,24 @@
+I'd like you to tell me how to best "monetize" the 9 months I've spent on the current project.
+The end goal was to predict the 5y growth of companies based on unstructured data from them (the full text of their financial statements + a few key stats from their websites). It failed miserably. Here is the list of the key steps and their success/failure status, as well as the metric used to define that status:
+1. Adapting ModernBERT (@financial_bert.py). Meaning: adding a number encoder/head. Status: great success. On a purely math synthetic dataset (adding, subtracting, dividing, multiplying numbers), the adapted model was able to predict results within 10% after only 30 minutes L4 hours.
+2. MLM fine-tuning of the modified ModernBERT on financial data (mlm_training_pipeline/*). Great success too. Text loss decreased a lot (0.86->0.5) and number loss was about 0.83 at the end (theoretical floor was around 0.5, if you look at the number loss function). Vibe testing on a full SEC filing gave great results (70% text accuracy, and 97% numbers predicted within one OOM). Tried 2D positional encoding for tabular data, which financial statements are full of. Both 2D RoPE, with non-orthogonal unit vectors to mimic the "human" way of reading tables (left to right, top to bottom) and learned positional encodings (right before attention computations) -> didn't work. Learned that RoPE can encode table contents perfectly, and doesn't need any kind of positional encoding, as long as cells are separated by tab spaces.
+3. T5-style training (t5_style_training_pipeline/*). Decided that encoder/decoder setup was better than contrastive learning (I have no labelled data) to train the CLS token|sentence embeddings. Initialized a decoder from the trained encoder. Added cross-attention layers, attending to an expanded view of the CLS-encoded sentences (16 (or 64, as per in the code) independent, full rank transformations of the CLS embedding per layer). Status: success. Participation number is around 128/768 (which is not great, but is not terrible either). Reconstruction loss was very small, despite aggressive decoder input masking. Realized that this setup would lead to an overemphasis on high-frequency information (because the encoder would only have to encode things that the decoder couldn't infer from the (heavily masked context). Which are high-frequency components. Like a pixel-level noised image retains most of its low-frequency information). Decided to add a contrastive loss term to mitigate that frequency bias, with positives defined as different chunks from the same documents, and negatives as chunks from different documents. Implemented a batching strategy to minimize padding wastes while ensuring a sufficient number of positives in each batch.
+4. CLS-aggregation training (cls_aggregator_training_pipeline/*). Full financial statements are way too long for ModernBERT's context window. Trained a transformer to aggregate all the CLS embeddings from each document into a single document embedding. Used a LeJEPA setup. Status: success. Very low MSE (0.05 I guess?) on the different views from the same document, and reasonable SIGReg loss. train_metrics:
+  loss: 0.2691562222881299
+  mse: 0.050331257580017504
+  reg: 2.188249595237501
+  n_batches: 33
+
+val_metrics:
+  loss: 0.24182305065914989
+  mse: 0.0550478066628178
+  reg: 1.8677524129549663
+  n_batches: 6
+
+Participation number was around 56 IIRC, which is quite good considering that it was already a 2nd order aggregation step, and that I only trained it on a corpus of 7,000 documents.
+5. Final training: predicting growth rate from document-level embedding (final_training_pipeline/*). Failed miserably. Used a simple linear regression head on top of the frozen CLS-aggregator encoder. Was able to capture in-distribution signal (predicting 3y or 5y growth rate on a held-out set on the training period: 0.18 correlation and 28% reduction in MSE compared to "predict the mean/median" baselines). Miserably failed to generalize to unseen periods (walk forward validation). Wondering if there is any signal to be found, though, because 2018-2021 and 2021-2025 growth rates are completely uncorrelated across companies, hinting that there is no "company IQ, that predicts growth rates independently from conjonctural circumstances".
+
+
+What I'd like you to do:
+1. Score the engineering quality of this project, based on the code and what I just wrote. (Ask agents to review the code, so as to not bloat your context window.)
+2. Give me a very wide sense of the next possibilities to monetize this project. Either as a line on my CV (along with a blog post) to get me hired somewhere if this project is worth it, or as a portfolio item for future freelance work, or as an advanced "NLP to quantitative prediction" brick that could be used elsewhere (credit rating, automatic CV screening, whatever: suggest what you think is most relevant.)
