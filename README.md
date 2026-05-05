@@ -2,15 +2,15 @@
 
 (Failing at) Predicting 5-year revenue growth of companies from unstructured data — full-text financial filings (SEC 10-K, UK Companies House) and website statistics — using a multi-stage NLP pipeline built on a numerically-augmented ModernBERT.
 
-Spent 9 months trying to solve an unsolvable problem. It has been a lot of fun,  and I've learned a lot.
+Spent 9 months trying to solve an unsolvable problem. It's been a lot of fun nonetheless, and I've learned a lot.
 
 ## Results
 
 | Stage | Metric | Status |
 |-------|--------|--------|
 | Number-aware MLM | Text loss 0.86→0.5, number loss ~0.83 (floor ~0.5) | Success |
-| T5-style CLS training | Participation 128/768, low reconstruction loss | Success |
-| Document aggregation (LeJEPA) | MSE 0.05, participation ~56 | Success |
+| T5-style CLS training | Participation 128/768, low reconstruction loss, good entropy (~ 0 average cosine sim) | Success |
+| Document aggregation (LeJEPA) | MSE 0.05, participation ~56, good entropy (~ 0 average cosine sim) | Success |
 | Growth prediction (in-distribution) | r=0.18, 28% MSE reduction vs. mean baseline | Partial |
 | Growth prediction (walk-forward) | No generalization to unseen periods | Failed |
 
