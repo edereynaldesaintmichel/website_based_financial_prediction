@@ -9,10 +9,10 @@ Reports cosine similarity distribution, per-dimension variance, norms,
 and effective dimensionality (PCA) across all document embeddings.
 
 Usage (multi-GPU):
-    torchrun --nproc_per_node=4 -m cls_aggregator_training_pipeline.eval_aggregator_embeddings
+    torchrun --nproc_per_node=4 -m cls_aggregator_jepa.eval_aggregator_embeddings
 
 Usage (single GPU):
-    python -m cls_aggregator_training_pipeline.eval_aggregator_embeddings
+    python -m cls_aggregator_jepa.eval_aggregator_embeddings
 """
 import argparse
 import os
@@ -25,7 +25,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cls_aggregator_training_pipeline.aggregator import CLSAggregator
+from cls_aggregator_jepa.aggregator import CLSAggregator
 from chunk_utils import (
     get_token_info,
     get_boundaries,

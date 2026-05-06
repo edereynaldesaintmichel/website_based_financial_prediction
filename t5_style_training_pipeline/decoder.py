@@ -36,7 +36,7 @@ from financial_bert import (
     PredictionHead,
 )
 
-NUM_MEMORY_SLOTS = 64
+NUM_MEMORY_SLOTS = 16
 
 class ExpandedMemoryCrossAttention(nn.Module):
     """Multi-head cross-attention to expanded CLS memory.

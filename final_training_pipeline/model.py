@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cls_aggregator_training_pipeline.aggregator import CLSAggregator
+from cls_aggregator_jepa.aggregator import CLSAggregator
 
 
 class GrowthPredictor(nn.Module):

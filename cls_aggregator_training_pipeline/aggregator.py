@@ -1,17 +1,15 @@
 """
-CLS Token Aggregator.
+CLS Token Aggregator: lightweight transformer over chunk-level CLS embeddings.
 
-Inputs: (B, N, D) CLS embeddings from N chunks of a document.
-Outputs: (B, N, D) per-position enriched embeddings.
+Takes N CLS tokens (one per chunk of a long document) and produces a single
+document-level embedding via self-attention with RoPE positional encoding.
 
 Architecture:
-    - Learnable mask token embedding, substituted at masked positions.
-    - Pre-norm transformer blocks with RoPE, flash attention (SDPA), SwiGLU FFN.
-    - No input projection, no final LayerNorm, no learnable [CLS].
-
-Training (see train.py): two independently-masked views per document, MSE
-between their mean-pooled outputs, with SIGReg on the distribution of pooled
-embeddings across documents as an anti-collapse regularizer.
+    - Learnable CLS token prepended to the sequence
+    - Pre-norm transformer blocks (LayerNorm -> Attention -> residual -> LayerNorm -> FFN -> residual)
+    - RoPE positional encoding
+    - SwiGLU FFN (4x expansion)
+    - Final LayerNorm on CLS output
 """
 import torch
 import torch.nn as nn
@@ -79,11 +77,14 @@ class AggregatorBlock(nn.Module):
 
 
 class CLSAggregator(nn.Module):
-    """Aggregator over chunk-level CLS embeddings.
+    """Transformer aggregator over chunk-level CLS embeddings.
 
-    Modules:
-        mask_token: learnable embedding, substituted at masked positions.
-        layers:     transformer stack, RoPE + flash attention + SwiGLU.
+    Prepends a learnable CLS token to the N chunk embeddings, runs
+    self-attention with RoPE, and returns the CLS output as a single
+    document-level representation.
+
+    Input:  (B, N, D) -- N CLS tokens from N chunks
+    Output: (B, D)    -- single document embedding
     """
 
     def __init__(
@@ -99,33 +100,37 @@ class CLSAggregator(nn.Module):
         self.num_heads = num_heads
         self.num_layers = num_layers
 
-        self.mask_token = nn.Parameter(torch.randn(hidden_size))
-
+        self.cls_token = nn.Parameter(torch.randn(1, hidden_size) * 0.02)
         self.rope = RotaryPositionEmbedding(hidden_size // num_heads)
         self.layers = nn.ModuleList([
             AggregatorBlock(hidden_size, num_heads, ffn_mult, dropout)
             for _ in range(num_layers)
         ])
+        self.final_norm = nn.LayerNorm(hidden_size)
 
-    def forward(self, cls_tokens, padding_mask=None, is_masked=None):
-        """Run the transformer. Returns (B, N, D) per-position outputs.
-
-        If `is_masked` is given, positions where it is True are replaced by
-        the learned mask token before the transformer runs.
+    def forward(self, cls_tokens, attention_mask=None):
         """
-        if is_masked is None:
-            x = cls_tokens
-        else:
-            mask_emb = self.mask_token.to(cls_tokens.dtype).view(1, 1, -1).expand_as(cls_tokens)
-            x = torch.where(is_masked.unsqueeze(-1), mask_emb, cls_tokens)
+        Args:
+            cls_tokens: (B, N, D) CLS embeddings from N chunks
+            attention_mask: (B, N) optional padding mask (1=valid, 0=pad)
+        Returns:
+            (B, D) single document embedding
+        """
+        B, N, _ = cls_tokens.shape
 
-        N = x.shape[1]
-        rope_cos, rope_sin = self.rope(N, x.device)
+        cls = self.cls_token.unsqueeze(0).expand(B, -1, -1)
+        x = torch.cat([cls, cls_tokens], dim=1)
+
+        rope_cos, rope_sin = self.rope(1 + N, cls_tokens.device)
 
         attn_mask = None
-        if padding_mask is not None:
-            attn_mask = padding_mask.bool()[:, None, None, :]
+        if attention_mask is not None:
+            mask = torch.cat([
+                attention_mask.new_ones(B, 1), attention_mask
+            ], dim=1)
+            attn_mask = mask.bool()[:, None, None, :]
 
         for layer in self.layers:
             x = layer(x, rope_cos, rope_sin, attn_mask)
-        return x
+
+        return self.final_norm(x[:, 0, :])

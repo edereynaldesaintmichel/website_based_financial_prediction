@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from split_utils import split_documents
 from final_training_pipeline.model import GrowthPredictor
-from cls_aggregator_training_pipeline.aggregator import CLSAggregator
+from cls_aggregator_jepa.aggregator import CLSAggregator
 
 
 HF_REPO_ID = "edereynal/financial_prediction"

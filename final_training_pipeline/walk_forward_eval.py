@@ -45,7 +45,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from cls_aggregator_training_pipeline.aggregator import CLSAggregator
+from cls_aggregator_jepa.aggregator import CLSAggregator
 from final_training_pipeline.model import GrowthPredictor
 from final_training_pipeline.train import form_doc_batches
 from split_utils import split_documents

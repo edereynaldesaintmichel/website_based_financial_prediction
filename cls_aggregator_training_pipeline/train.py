@@ -1,38 +1,36 @@
 """
-Two-view consistency training for the CLS aggregator.
+CLS Aggregator training: chunking -> CLS encoding -> aggregation -> decoder denoising.
 
-Pipeline:
-1. Chunk every document with boundary-aware random chunk sizes.
-2. Encode every chunk with the frozen T5 encoder to get per-chunk CLS embeddings.
-   Results are cached on disk per epoch (expensive, done once per seed/epoch).
-3. Per batch of documents, draw two independent masks (view A and view B) and
-   run the aggregator twice (different mask positions and different dropout):
-      out_a = aggregator(cls, mask_a)              # (B, N, D)
-      out_b = aggregator(cls, mask_b)              # (B, N, D)
-      pool_a, pool_b = masked_mean(out_{a,b}, valid)       # (B, D)
-      L_mse = MSE(pool_a, pool_b)                          # view consistency
-      L_reg = SIGReg(concat[pool_a, pool_b])               # anti-collapse
-      loss  = L_mse + λ · L_reg
+Per epoch:
+1. Chunk each document twice with random strategies:
+   - Encoder: consistent random target size per doc, segment-aware boundaries
+   - Decoder: random target size per chunk, random boundaries
+2. Sort encoder chunks by length, batch by token budget, compute CLS embeddings
+3. Gather CLS embeddings per document -> aggregator input
+4. Sort decoder chunks by length, batch by token budget
+5. Train: aggregator(doc_CLS) -> single enriched CLS -> decoder denoises chunk -> loss
+6. Contrastive loss: same document with 2 dropout masks -> positive pair,
+   different documents -> negatives (InfoNCE)
 
-Inference: mean-pool `aggregator(cls_tokens)` over valid positions.
+Encoder is frozen. Aggregator and decoder are trained.
 
-Usage:
+Usage (single GPU):
     python -m cls_aggregator_training_pipeline.train \
         --data mlm_data/documents.pt \
         --checkpoint checkpoints/t5_cls/checkpoint_epoch5/full_model.pt
 
-Multi-GPU:
-    torchrun --nproc_per_node=4 -m cls_aggregator_training_pipeline.train ...
+Usage (multi-GPU via DDP):
+    torchrun --nproc_per_node=4 -m cls_aggregator_training_pipeline.train \
+        --data mlm_data/documents.pt \
+        --checkpoint checkpoints/t5_cls/checkpoint_epoch5/full_model.pt
 """
 import argparse
 import math
 import os
 import random
 import sys
-import threading
 import time
-from collections import deque
-
+from collections import defaultdict, deque
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -41,26 +39,26 @@ from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cls_aggregator_training_pipeline.aggregator import CLSAggregator
-from cls_aggregator_training_pipeline.muon import Muon, CombinedOptimizer
 from chunk_utils import (
-    get_token_info, get_boundaries, chunk_spans, extract_chunk, pad_and_collate,
+    get_token_info,
+    get_boundaries,
+    chunk_spans,
+    extract_chunk,
+    pad_and_collate,
 )
 from financial_bert import FinancialModernBertConfig
 from split_utils import split_documents
 from t5_style_training_pipeline.decoder import T5StyleModel
+from t5_style_training_pipeline.train import create_masked_inputs
 
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
 
-HF_REPO_ID = "edereynal/financial_prediction"
-HF_REPO_TYPE = "dataset"
 
 CHUNK_MIN = 128
 CHUNK_MAX = 1024
-MIN_DOC_CHUNKS = 3          # need at least one masked + one visible, with headroom
-MIN_SIGREG_SAMPLES = 32     # SIGReg skipped if pooled-embedding batch is tiny
 
 
-# ─── Distributed helpers ────────────────────────────────────────────────────
+# --- Distributed Helpers ---
 
 def setup_distributed():
     if "RANK" not in os.environ:
@@ -81,89 +79,134 @@ def rprint(rank, *args, **kwargs):
     if rank == 0:
         print(*args, **kwargs)
 
+# --- Model Loading ---
 
-# ─── HF upload (background, best-effort) ────────────────────────────────────
-
-def upload_to_hf_async(local_path, repo_path):
-    """Upload a single file to HF in a background thread. Never blocks or
-    raises — failures are logged and training continues."""
-    def _run():
-        try:
-            from huggingface_hub import HfApi
-            HfApi().upload_file(
-                path_or_fileobj=local_path,
-                path_in_repo=repo_path,
-                repo_id=HF_REPO_ID,
-                repo_type=HF_REPO_TYPE,
-            )
-            print(f"  HF: uploaded {repo_path}")
-        except Exception as e:
-            print(f"  HF upload failed for {repo_path} (non-fatal): {e}")
-    threading.Thread(target=_run, daemon=True).start()
-
-
-# ─── T5 encoder (frozen) ────────────────────────────────────────────────────
-
-def load_encoder(checkpoint_path, device, rank=0):
+def load_t5_model(checkpoint_path, device, rank=0):
+    """Load T5 model from checkpoint. Encoder is frozen, decoder is trainable."""
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     config = FinancialModernBertConfig.from_pretrained(PRETRAINED_ID)
     config.num_magnitude_bins = ckpt["args"].get("num_magnitude_bins", 128)
 
     model = T5StyleModel(config)
     state_dict = {k.removeprefix("_orig_mod."): v
-                  for k, v in ckpt["model_state_dict"].items()
-                  if not k.removeprefix("_orig_mod.").startswith("decoder.")}
+                  for k, v in ckpt["model_state_dict"].items()}
     del ckpt
-    model.load_state_dict(state_dict, strict=False)
+    model.load_state_dict(state_dict)
     del state_dict
 
     model.encoder.eval()
     for p in model.encoder.parameters():
         p.requires_grad_(False)
-    # Decoder is unused — drop it to free memory.
-    del model.decoder
-    torch.cuda.empty_cache()
-
     model.to(device)
+
     n_enc = sum(p.numel() for p in model.encoder.parameters()) / 1e6
-    rprint(rank, f"  Loaded T5 encoder: {n_enc:.1f}M params (frozen)")
+    n_dec = sum(p.numel() for p in model.decoder.parameters()) / 1e6
+    rprint(rank, f"  Loaded T5 model: encoder {n_enc:.1f}M (frozen), "
+                 f"decoder {n_dec:.1f}M (trainable)")
     return model, config
 
 
-# ─── Chunking & CLS encoding ────────────────────────────────────────────────
+# --- Batching ---
 
-def form_encoder_batches(items, token_budget):
-    batches, current, current_max = [], [], 0
+def form_batches(items, token_budget):
+    batches = []
+    current = []
+    current_max = 0
+
     for item in items:
         l = item["seq_length"]
         new_max = max(current_max, l)
         if current and new_max * (len(current) + 1) > token_budget:
             batches.append(current)
-            current, current_max = [item], l
+            current = [item]
+            current_max = l
         else:
             current.append(item)
             current_max = new_max
+
     if current:
         batches.append(current)
     return batches
 
 
+AGG_COST_WEIGHT = 6
+DEC_COST_WEIGHT = 30
+
+
+def form_batches_2d(items, budget, bucket_width=16):
+    """Batch decoder chunks using 2D bucketing (dec_len x n_cls).
+
+    Groups chunks from the same document together and accounts for
+    aggregator memory cost (per unique document) separately from
+    decoder memory cost (per chunk).
+    """
+    buckets = defaultdict(list)
+    for item in items:
+        key = (item["seq_length"] + bucket_width - 1) // bucket_width * bucket_width
+        buckets[key].append(item)
+
+    all_batches = []
+    for bucket_dec_len, bucket_items in buckets.items():
+        bucket_items.sort(key=lambda c: (c["n_cls"], c["doc_idx"]))
+
+        current_batch = []
+        current_docs = set()
+        current_max_n_cls = 0
+
+        for chunk in bucket_items:
+            doc_idx = chunk["doc_idx"]
+            n_cls = chunk["n_cls"]
+
+            new_unique = len(current_docs | {doc_idx})
+            new_max_n_cls = max(current_max_n_cls, n_cls)
+            new_n_chunks = len(current_batch) + 1
+
+            cost = (AGG_COST_WEIGHT * new_unique * new_max_n_cls
+                    + DEC_COST_WEIGHT * new_n_chunks * bucket_dec_len)
+
+            if current_batch and cost > budget:
+                all_batches.append(current_batch)
+                current_batch = [chunk]
+                current_docs = {doc_idx}
+                current_max_n_cls = n_cls
+            else:
+                current_batch.append(chunk)
+                current_docs.add(doc_idx)
+                current_max_n_cls = new_max_n_cls
+
+        if current_batch:
+            all_batches.append(current_batch)
+
+    random.shuffle(all_batches)
+    return all_batches
+
+
+# --- CLS Computation ---
+
 @torch.no_grad()
 def compute_all_cls(model, enc_chunks, device, token_budget, pad_id,
                     rank=0, world_size=1, cache_path=None):
-    """Returns dict: doc_idx → Tensor(n_chunks, D) on CPU."""
-    batches = form_encoder_batches(enc_chunks, token_budget)
+    """Compute CLS embeddings for all encoder chunks.
+
+    In multi-GPU mode, each rank processes its shard of batches, saves to a
+    temporary file, and rank 0 merges all shards into the final cache.
+
+    Returns: dict of doc_idx -> Tensor(N, D) on CPU.
+    """
+    batches = form_batches(enc_chunks, token_budget)
     my_batches = batches[rank::world_size]
 
     hidden_size = None
-    results = {}  # doc_idx → {chunk_idx: cls_vec}
+    results = {}
 
     pbar = tqdm(my_batches, desc="  CLS embeddings", unit="batch",
                 disable=(rank != 0))
     for batch in pbar:
         ids, num_mask, num_vals, attn_mask = pad_and_collate(batch, pad_id)
-        ids = ids.to(device); num_mask = num_mask.to(device)
-        num_vals = num_vals.to(device); attn_mask = attn_mask.to(device)
+        ids = ids.to(device)
+        num_mask = num_mask.to(device)
+        num_vals = num_vals.to(device)
+        attn_mask = attn_mask.to(device)
 
         with torch.autocast("cuda", dtype=torch.bfloat16):
             embeds = model._build_embeds(
@@ -175,176 +218,121 @@ def compute_all_cls(model, enc_chunks, device, token_budget, pad_id,
                 inputs_embeds=embeds, attention_mask=attn_mask,
             )
         cls_vecs = out.last_hidden_state[:, 0, :].float().cpu()
+
         if hidden_size is None:
             hidden_size = cls_vecs.shape[1]
 
         for i, chunk in enumerate(batch):
-            d, c = chunk["doc_idx"], chunk["chunk_idx"]
-            results.setdefault(d, {})[c] = cls_vecs[i]
+            doc_idx = chunk["doc_idx"]
+            chunk_idx = chunk["chunk_idx"]
+            if doc_idx not in results:
+                results[doc_idx] = {}
+            results[doc_idx][chunk_idx] = cls_vecs[i]
 
     torch.cuda.empty_cache()
 
-    # Merge across ranks via disk shards (avoids all-gather memory spike).
     if world_size > 1 and cache_path is not None:
-        shard = cache_path + f".shard_{rank}"
-        torch.save(results, shard)
+        shard_path = cache_path + f".shard_{rank}"
+        torch.save(results, shard_path)
         del results
         dist.barrier()
+
         if rank == 0:
             merged = {}
             for r in range(world_size):
-                s = torch.load(cache_path + f".shard_{r}",
-                               map_location="cpu", weights_only=False)
-                for d, cd in s.items():
-                    merged.setdefault(d, {}).update(cd)
-                del s
+                shard = torch.load(
+                    cache_path + f".shard_{r}",
+                    map_location="cpu", weights_only=False)
+                for doc_idx, chunks_dict in shard.items():
+                    if doc_idx not in merged:
+                        merged[doc_idx] = {}
+                    merged[doc_idx].update(chunks_dict)
+                del shard
             results = merged
         else:
             return None
     elif world_size > 1:
-        gathered = [None] * world_size
-        dist.all_gather_object(gathered, results)
+        all_results = [None] * world_size
+        dist.all_gather_object(all_results, results)
         merged = {}
-        for r in gathered:
-            for d, cd in r.items():
-                merged.setdefault(d, {}).update(cd)
+        for r in all_results:
+            for doc_idx, chunks_dict in r.items():
+                if doc_idx not in merged:
+                    merged[doc_idx] = {}
+                merged[doc_idx].update(chunks_dict)
         results = merged
 
     if hidden_size is None:
         hidden_size = 768
 
     doc_cls = {}
-    for d, cd in results.items():
-        n = max(cd.keys()) + 1
-        t = torch.zeros(n, hidden_size)
-        for ci, v in cd.items():
-            t[ci] = v
-        doc_cls[d] = t
+    for doc_idx, chunks_dict in results.items():
+        n = max(chunks_dict.keys()) + 1
+        tensor = torch.zeros(n, hidden_size)
+        for ci, vec in chunks_dict.items():
+            tensor[ci] = vec
+        doc_cls[doc_idx] = tensor
+
     return doc_cls
 
 
-def chunk_documents(documents, tok_info, rank=0):
-    cls_id, sep_id, nl_ids = tok_info["cls_id"], tok_info["sep_id"], tok_info["newline_ids"]
-    all_enc_chunks = []
-    doc_n_chunks = {}
-    for doc_idx, doc in enumerate(documents):
-        content_len = len(doc["input_ids"]) - 2
-        if content_len < 1:
-            continue
-        boundaries = get_boundaries(doc["input_ids"], nl_ids)
-        target = random.randint(CHUNK_MIN, CHUNK_MAX)
-        spans = chunk_spans(content_len, boundaries, lambda t=target: t)
-        if len(spans) < MIN_DOC_CHUNKS:
-            continue
-        doc_n_chunks[doc_idx] = len(spans)
-        for ci, (s, e) in enumerate(spans):
-            chunk = extract_chunk(doc, s, e, cls_id, sep_id)
-            chunk["doc_idx"] = doc_idx
-            chunk["chunk_idx"] = ci
-            all_enc_chunks.append(chunk)
-    n = len(all_enc_chunks)
-    avg = sum(c["seq_length"] for c in all_enc_chunks) / max(n, 1)
-    rprint(rank, f"  Chunks: {n} (avg {avg:.0f} tokens), "
-                 f"{len(doc_n_chunks)} documents ≥{MIN_DOC_CHUNKS} chunks")
-    return all_enc_chunks, doc_n_chunks
+# --- Loss ---
+
+def compute_loss(text_logits, mag_logits, labels_text, labels_magnitude, config):
+    loss_text = F.cross_entropy(
+        text_logits.view(-1, config.vocab_size),
+        labels_text.view(-1),
+        ignore_index=-100,
+    )
+
+    valid = labels_magnitude.view(-1) != -100
+    if valid.any():
+        targets = labels_magnitude.view(-1)[valid]
+        preds = mag_logits.view(-1, config.num_magnitude_bins)[valid]
+
+        mn, mx = config.magnitude_min, config.magnitude_max
+        n_bins = config.num_magnitude_bins
+        norm = (targets.clamp(mn, mx) - mn) / (mx - mn) * (n_bins - 1)
+        lo = norm.floor().long()
+        hi = norm.ceil().long()
+        w_hi = norm - lo.float()
+        w_lo = 1.0 - w_hi
+
+        log_p = F.log_softmax(preds, dim=-1)
+        loss_mag = -(
+            w_lo * log_p.gather(1, lo.unsqueeze(1)).squeeze(1)
+            + w_hi * log_p.gather(1, hi.unsqueeze(1)).squeeze(1)
+        ).mean()
+    else:
+        loss_mag = 0.0 * mag_logits.sum()
+
+    return loss_text + loss_mag, loss_text, loss_mag
 
 
-# ─── Batching documents ─────────────────────────────────────────────────────
-
-def form_doc_batches(doc_ids_to_n, cls_token_budget):
-    """Group doc_idx values into batches whose padded CLS tensor respects a
-    cls-token budget ((B+pad) × max_n_cls ≤ budget).
-
-    Sorts docs by n_chunks and greedily packs consecutive docs until the next
-    one would exceed the budget; then shuffles batch order.
-    """
-    items = sorted(doc_ids_to_n.items(), key=lambda x: x[1])  # (doc_idx, n)
-
-    batches = []
-    cur = []
-    cur_max = 0
-    for d, n in items:
-        new_max = max(cur_max, n)
-        if cur and (len(cur) + 1) * new_max > cls_token_budget:
-            batches.append(cur)
-            cur = [d]
-            cur_max = n
-        else:
-            cur.append(d)
-            cur_max = new_max
-    if cur:
-        batches.append(cur)
-    random.shuffle(batches)
-    return batches
+def compute_contrastive_loss(z1, z2, temperature=0.05):
+    logits = z1 @ z2.T / temperature
+    labels = torch.arange(z1.shape[0], device=z1.device)
+    loss = (F.cross_entropy(logits, labels)
+            + F.cross_entropy(logits.T, labels)) * 0.5
+    return loss
 
 
-def pad_doc_batch(doc_cls, doc_ids):
-    seqs = [doc_cls[d] for d in doc_ids]
-    B = len(seqs)
-    max_n = max(s.shape[0] for s in seqs)
-    D = seqs[0].shape[1]
-    padded = torch.zeros(B, max_n, D)
-    valid = torch.zeros(B, max_n, dtype=torch.bool)
-    for i, s in enumerate(seqs):
-        padded[i, :s.shape[0]] = s
-        valid[i, :s.shape[0]] = True
-    return padded, valid
+def evaluate_contrastive_positives(dec_batches):
+    docs_per_batch = []
+    for batch in dec_batches:
+        n_unique = len(set(c["doc_idx"] for c in batch))
+        docs_per_batch.append(n_unique)
+
+    n_batches = len(docs_per_batch)
+    n_contrastive = sum(1 for d in docs_per_batch if d > 1)
+    avg_docs = sum(docs_per_batch) / max(n_batches, 1)
+    min_docs = min(docs_per_batch) if docs_per_batch else 0
+    max_docs = max(docs_per_batch) if docs_per_batch else 0
+
+    return avg_docs, min_docs, max_docs, n_contrastive, n_batches
 
 
-# ─── Latent MLM loss ────────────────────────────────────────────────────────
-
-def sample_mask(valid, mask_prob, min_mask, generator=None):
-    """Per-row random mask.
-
-    For each row: mask ceil(mask_prob * n_valid) positions, clamped to
-    [min_mask, n_valid-1] so at least one token remains visible.
-    Returns (B, N) bool.
-    """
-    B, N = valid.shape
-    device = valid.device
-    n_valid = valid.sum(dim=1)                                    # (B,)
-    n_mask = (mask_prob * n_valid.float()).ceil().long()
-    n_mask = torch.clamp(n_mask, min=min_mask)
-    n_mask = torch.minimum(n_mask, torch.clamp(n_valid - 1, min=0))  # keep ≥1 visible
-
-    scores = torch.rand(B, N, device=device, generator=generator)
-    scores = scores.masked_fill(~valid, float("-inf"))
-    sorted_scores, _ = scores.sort(dim=1, descending=True)
-    idx = (n_mask - 1).clamp(min=0).unsqueeze(1)
-    thresh = sorted_scores.gather(1, idx)                         # (B, 1)
-    is_masked = (scores >= thresh) & valid & (n_mask.unsqueeze(1) > 0)
-    return is_masked
-
-
-def sigreg_loss(x, sketch_dim=64):
-    """Force ECF(x) ~ ECF(standard Gaussian) in a random sketch direction.
-
-    x: (N, C). Returns scalar.
-    """
-    N, C = x.shape
-    A = torch.randn(C, sketch_dim, device=x.device, dtype=x.dtype)
-    A = A / (A.norm(p=2, dim=0, keepdim=True) + 1e-6)
-
-    t = torch.linspace(-5, 5, 17, device=x.device, dtype=x.dtype)
-    exp_f = torch.exp(-0.5 * t * t)                               # (T,)
-
-    proj = x @ A                                                  # (N, sketch)
-    args = proj.unsqueeze(2) * t.view(1, 1, -1)                   # (N, sketch, T)
-    ecf = torch.exp(1j * args.float()).mean(dim=0)                # (sketch, T)
-
-    diff_sq = (ecf - exp_f.float().unsqueeze(0)).abs().square()
-    err = diff_sq * exp_f.float().unsqueeze(0)
-    loss = torch.trapz(err, t.float(), dim=1) * N
-    return loss.mean()
-
-
-def masked_mean(x, valid):
-    """Mean-pool (B, N, D) along N over valid positions → (B, D)."""
-    v = valid.unsqueeze(-1).to(x.dtype)
-    return (x * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
-
-
-# ─── LR schedule ────────────────────────────────────────────────────────────
+# --- LR Schedule ---
 
 def get_cosine_schedule(optimizer, warmup_steps, total_steps):
     def lr_lambda(step):
@@ -355,207 +343,451 @@ def get_cosine_schedule(optimizer, warmup_steps, total_steps):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-# ─── Epoch ──────────────────────────────────────────────────────────────────
+# --- Epoch ---
 
-def cache_path_for(args, cache_idx, training):
-    tag = "train" if training else "val"
-    return os.path.join(
-        args.cls_cache_dir, f"cls_cache_{tag}_epoch{cache_idx}.pt")
-
-
-def ensure_cls_cache(cache_idx, training, model, documents, args, tok_info,
-                     device, rank, world_size):
-    """Compute (if missing) and persist the CLS cache for a given cache_idx.
-
-    Chunking is seeded by cache_idx (not epoch), so caches are deterministic
-    and can be reused when epochs cycle back to the same index.
-    """
-    cls_cache_path = cache_path_for(args, cache_idx, training)
-    if os.path.exists(cls_cache_path):
-        return cls_cache_path
-
-    rng_state = random.getstate()
-    random.seed(args.seed + cache_idx + (0 if training else 10000))
-    try:
-        all_enc_chunks, _ = chunk_documents(documents, tok_info, rank=rank)
-    finally:
-        random.setstate(rng_state)
-    all_enc_chunks.sort(key=lambda c: c["seq_length"])
-
-    assert model is not None, "encoder required to compute CLSs (no cache)"
-    doc_cls = compute_all_cls(
-        model, all_enc_chunks, device, args.encoder_token_budget,
-        tok_info["pad_id"], rank=rank, world_size=world_size,
-        cache_path=cls_cache_path)
-    del all_enc_chunks
-
-    if rank == 0:
-        torch.save(doc_cls, cls_cache_path)
-        rprint(rank, f"  Cached CLS embeddings to {cls_cache_path}")
-        upload_to_hf_async(
-            cls_cache_path,
-            f"aggregator/cls_cache/{os.path.basename(cls_cache_path)}",
-        )
-        for r in range(world_size):
-            shard = cls_cache_path + f".shard_{r}"
-            if os.path.exists(shard):
-                os.remove(shard)
-    if world_size > 1:
-        dist.barrier()
-    torch.cuda.empty_cache()
-    return cls_cache_path
-
-
-def run_epoch(aggregator, optimizer, scheduler,
-              device, epoch, args, training=True,
+def run_epoch(aggregator, decoder, model, documents, optimizer, scheduler,
+              device, epoch, args, config, tok_info, training=True,
               rank=0, world_size=1):
     prefix = "Train" if training else "Val"
-    aggregator.train() if training else aggregator.eval()
+    contrastive_lambda = getattr(args, "contrastive_lambda", 0.0)
+    contrastive_temp = getattr(args, "contrastive_temp", 0.05)
+    if training:
+        aggregator.train()
+        decoder.train()
+    else:
+        aggregator.eval()
+        decoder.eval()
 
     rng_state = random.getstate()
-    random.seed(args.seed + epoch * 1337 + (0 if training else 10000))
+    random.seed(args.seed + epoch + (0 if training else 10000))
 
-    # ─── Load CLS cache (cycles every num_cached_epochs) ────────────────
-    cache_idx = epoch % args.num_cached_epochs
-    cls_cache_path = cache_path_for(args, cache_idx, training)
-    assert os.path.exists(cls_cache_path), (
-        f"CLS cache missing: {cls_cache_path}. Precomputation should run "
-        "before training.")
-    rprint(rank, f"  Loading CLS cache (epoch {epoch} → idx {cache_idx}): "
-                 f"{cls_cache_path}")
-    doc_cls = torch.load(cls_cache_path, map_location="cpu", weights_only=False)
-    doc_n_chunks = {d: t.shape[0] for d, t in doc_cls.items()}
+    cls_id = tok_info["cls_id"]
+    sep_id = tok_info["sep_id"]
+    pad_id = tok_info["pad_id"]
+    mask_id = tok_info["mask_id"]
+    nl_ids = tok_info["newline_ids"]
+    mag_sentinel = config.magnitude_max + 1.0
 
-    # ─── Form doc batches, shard across ranks ───────────────────────────
-    batches = form_doc_batches(doc_n_chunks, args.cls_token_budget)
-    rprint(rank, f"  {len(batches)} doc batches "
-                 f"(budget {args.cls_token_budget} CLS tokens)")
-    batches = batches[rank::world_size]
+    # Step 1: Chunk all documents
+    all_enc_chunks = []
+    all_dec_chunks = []
+    doc_enc_spans = {}
 
-    # ─── Iterate ────────────────────────────────────────────────────────
-    totals = dict(loss=0.0, mse=0.0, reg=0.0, n=0)
-    recent_mse = deque(maxlen=100)
-    recent_reg = deque(maxlen=100)
+    for doc_idx, doc in enumerate(documents):
+        content_len = len(doc["input_ids"]) - 2
+        if content_len < 1:
+            continue
+
+        boundaries = get_boundaries(doc["input_ids"], nl_ids)
+
+        enc_target = random.randint(CHUNK_MIN, CHUNK_MAX)
+        enc_spans = chunk_spans(content_len, boundaries, lambda: enc_target)
+        doc_enc_spans[doc_idx] = enc_spans
+
+        for ci, (s, e) in enumerate(enc_spans):
+            chunk = extract_chunk(doc, s, e, cls_id, sep_id)
+            chunk["doc_idx"] = doc_idx
+            chunk["chunk_idx"] = ci
+            all_enc_chunks.append(chunk)
+
+        dec_spans = chunk_spans(
+            content_len, boundaries, lambda: random.randint(CHUNK_MIN, CHUNK_MAX))
+        n_cls = len(enc_spans)
+        for ci, (s, e) in enumerate(dec_spans):
+            chunk = extract_chunk(doc, s, e, cls_id, sep_id)
+            chunk["doc_idx"] = doc_idx
+            chunk["n_cls"] = n_cls
+            all_dec_chunks.append(chunk)
+
+    n_enc = len(all_enc_chunks)
+    n_dec = len(all_dec_chunks)
+    avg_enc = sum(c["seq_length"] for c in all_enc_chunks) / max(n_enc, 1)
+    avg_dec = sum(c["seq_length"] for c in all_dec_chunks) / max(n_dec, 1)
+    rprint(rank, f"  Chunks: {n_enc} encoder (avg {avg_enc:.0f}), "
+                 f"{n_dec} decoder (avg {avg_dec:.0f})")
+
+    # Step 2: Compute CLS embeddings (cached to disk)
+    cache_tag = "train" if training else "val"
+    cls_cache_path = os.path.join(
+        args.output_dir, f"cls_cache_{cache_tag}_epoch{epoch}.pt")
+
+    if os.path.exists(cls_cache_path):
+        rprint(rank, f"  Loading cached CLS embeddings from {cls_cache_path}")
+        doc_cls = torch.load(cls_cache_path, map_location="cpu", weights_only=False)
+        del all_enc_chunks
+    else:
+        all_enc_chunks.sort(key=lambda c: c["seq_length"])
+        doc_cls = compute_all_cls(
+            model, all_enc_chunks, device, args.encoder_token_budget, pad_id,
+            rank=rank, world_size=world_size, cache_path=cls_cache_path)
+        del all_enc_chunks
+        if rank == 0:
+            torch.save(doc_cls, cls_cache_path)
+            rprint(rank, f"  Cached CLS embeddings to {cls_cache_path}")
+            for r in range(world_size):
+                shard = cls_cache_path + f".shard_{r}"
+                if os.path.exists(shard):
+                    os.remove(shard)
+        if world_size > 1:
+            dist.barrier()
+            if doc_cls is None:
+                doc_cls = torch.load(cls_cache_path, map_location="cpu",
+                                     weights_only=False)
+    torch.cuda.empty_cache()
+
+    # Step 3: 2D bucketing (dec_len x n_cls), form batches
+    avg_cls_per_doc = n_enc / max(len(doc_enc_spans), 1)
+    batch_budget = (DEC_COST_WEIGHT * args.decoder_token_budget
+                    + AGG_COST_WEIGHT * avg_cls_per_doc)
+    rprint(rank, f"  Batch budget: {batch_budget:.0f} "
+                 f"(avg {avg_cls_per_doc:.1f} CLS/doc)")
+    dec_batches = form_batches_2d(all_dec_chunks, batch_budget)
+    del all_dec_chunks
+
+    # Padding waste estimation
+    total_dec_useful = 0
+    total_dec_padded = 0
+    total_agg_useful = 0
+    total_agg_padded = 0
+    for batch in dec_batches:
+        max_dec = max(c["seq_length"] for c in batch)
+        total_dec_useful += sum(c["seq_length"] for c in batch)
+        total_dec_padded += max_dec * len(batch)
+        docs = {}
+        for c in batch:
+            docs[c["doc_idx"]] = c["n_cls"]
+        max_cls = max(docs.values())
+        total_agg_useful += sum(docs.values())
+        total_agg_padded += max_cls * len(docs)
+    dec_waste = 1.0 - total_dec_useful / max(total_dec_padded, 1)
+    agg_waste = 1.0 - total_agg_useful / max(total_agg_padded, 1)
+    weighted_waste = (
+        (DEC_COST_WEIGHT * (total_dec_padded - total_dec_useful)
+         + AGG_COST_WEIGHT * (total_agg_padded - total_agg_useful))
+        / max(DEC_COST_WEIGHT * total_dec_padded
+              + AGG_COST_WEIGHT * total_agg_padded, 1)
+    )
+    rprint(rank, f"  Padding waste: decoder {dec_waste:.1%}, "
+                 f"aggregator {agg_waste:.1%}, "
+                 f"weighted {weighted_waste:.1%}")
+    rprint(rank, f"  {len(dec_batches)} decoder batches")
+
+    # Contrastive positive stats
+    avg_docs, min_docs, max_docs, n_cl, n_total = evaluate_contrastive_positives(
+        dec_batches)
+    rprint(rank, f"  Contrastive positives: {avg_docs:.1f} avg docs/batch "
+                 f"(min {min_docs}, max {max_docs}), "
+                 f"{n_cl}/{n_total} batches with >=2 docs")
+
+    # Shard batches across ranks
+    dec_batches = dec_batches[rank::world_size]
+
+    # Pre-collate decoder batches into pinned memory
+    dec_collated = []
+    for batch in dec_batches:
+        ids, num_mask, num_vals, attn_mask = pad_and_collate(batch, pad_id)
+        dec_collated.append((
+            ids.pin_memory(),
+            num_mask.pin_memory(),
+            num_vals.pin_memory(),
+            attn_mask.pin_memory(),
+        ))
+
+    # Step 4: Train/eval on decoder batches
+    decoder_inner = decoder.module if isinstance(decoder, DDP) else decoder
+
+    total_loss = 0.0
+    total_loss_text = 0.0
+    total_loss_mag = 0.0
+    total_loss_contrastive = 0.0
+    total_correct = 0
+    total_masked = 0
+    n_batches = 0
+    accum_count = 0
+    recent_loss_text = deque(maxlen=100)
+    recent_loss_mag = deque(maxlen=100)
+    recent_loss_contrastive = deque(maxlen=100)
 
     prev_grad = torch.is_grad_enabled()
     if not training:
         torch.set_grad_enabled(False)
+
     if training:
         optimizer.zero_grad()
-    accum = 0
 
     try:
-        pbar = tqdm(batches, desc=f"  {prefix}", unit="batch", disable=(rank != 0))
-        for doc_ids in pbar:
-            padded, valid = pad_doc_batch(doc_cls, doc_ids)
-            padded = padded.to(device, non_blocking=True)
-            valid = valid.to(device, non_blocking=True)
+        pbar = tqdm(zip(dec_batches, dec_collated), total=len(dec_batches),
+                    desc=f"  {prefix}", unit="batch", disable=(rank != 0))
+        for batch_idx, (batch_chunks, collated) in enumerate(pbar):
+            doc_indices = list(set(c["doc_idx"] for c in batch_chunks))
+            cls_seqs = [doc_cls[d] for d in doc_indices]
+            max_n = max(s.shape[0] for s in cls_seqs)
+            padded = torch.zeros(len(doc_indices), max_n, cls_seqs[0].shape[1])
+            agg_mask = torch.zeros(len(doc_indices), max_n)
+            for i, s in enumerate(cls_seqs):
+                padded[i, :s.shape[0]] = s
+                agg_mask[i, :s.shape[0]] = 1
 
-            mask_a = sample_mask(
-                valid, mask_prob=args.mask_prob, min_mask=args.min_mask)
-            mask_b = sample_mask(
-                valid, mask_prob=args.mask_prob, min_mask=args.min_mask)
+            padded_dev = padded.to(device)
+            agg_mask_dev = agg_mask.to(device)
 
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                out_a = aggregator(padded, valid, mask_a)
-                out_b = aggregator(padded, valid, mask_b)
+                enriched = aggregator(padded_dev, agg_mask_dev)
+                doc_to_cls = {d: enriched[i] for i, d in enumerate(doc_indices)}
+                batch_cls = torch.stack(
+                    [doc_to_cls[c["doc_idx"]] for c in batch_chunks])
 
-            pool_a = masked_mean(out_a.float(), valid)
-            pool_b = masked_mean(out_b.float(), valid)
+                # Contrastive loss
+                loss_cl = torch.tensor(0.0, device=device)
+                if training and contrastive_lambda > 0 and len(doc_indices) > 1:
+                    enriched2 = aggregator(padded_dev, agg_mask_dev)
+                    z1 = F.normalize(enriched.float(), dim=-1)
+                    z2 = F.normalize(enriched2.float(), dim=-1)
+                    loss_cl = compute_contrastive_loss(
+                        z1, z2, temperature=contrastive_temp)
 
-            mse = F.mse_loss(pool_a, pool_b)
+                ids, num_mask, num_vals, attn_mask = (
+                    t.to(device, non_blocking=True) for t in collated)
 
-            if pool_a.shape[0] >= MIN_SIGREG_SAMPLES:
-                reg = 0.5 * (sigreg_loss(pool_a) + sigreg_loss(pool_b))
-            else:
-                reg = pool_a.new_zeros(())
-            loss = mse + args.sigreg_lambda * reg
+                (m_ids, m_nums, m_num_mask,
+                 labels_t, labels_m) = create_masked_inputs(
+                    ids, num_mask, num_vals,
+                    mask_token_id=mask_id, pad_token_id=pad_id,
+                    magnitude_sentinel=mag_sentinel,
+                    vocab_size=config.vocab_size,
+                    magnitude_min=config.magnitude_min,
+                    magnitude_max=config.magnitude_max,
+                    mask_prob_min=args.mask_prob_min,
+                    mask_prob_max=args.mask_prob_max,
+                )
+
+                dec_embeds = model._build_embeds(
+                    m_ids, m_nums, m_num_mask,
+                    decoder_inner._get_tok_embeddings(),
+                    decoder_inner.number_embedder,
+                )
+                text_logits, mag_logits = decoder(
+                    dec_embeds, batch_cls, attn_mask)
+
+            text_logits = text_logits.float()
+            mag_logits = mag_logits.float()
+            loss_recon, lt, lm = compute_loss(
+                text_logits, mag_logits, labels_t, labels_m, config)
+            loss = loss_recon + contrastive_lambda * loss_cl
 
             if training:
-                accum += 1
+                accum_count += 1
                 (loss / args.grad_accum_steps).backward()
-                if accum % args.grad_accum_steps == 0:
+
+                if accum_count % args.grad_accum_steps == 0:
                     torch.nn.utils.clip_grad_norm_(
-                        aggregator.parameters(), args.max_grad_norm)
+                        list(aggregator.parameters()) +
+                        list(decoder.parameters()),
+                        args.max_grad_norm)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad()
 
-            totals["loss"] += loss.item()
-            totals["mse"] += mse.item()
-            totals["reg"] += reg.item() if torch.is_tensor(reg) else float(reg)
-            totals["n"] += 1
-            recent_mse.append(mse.item())
-            recent_reg.append(reg.item() if torch.is_tensor(reg) else float(reg))
+            total_loss += loss.item()
+            total_loss_text += lt.item()
+            total_loss_mag += lm.item()
+            cl_val = loss_cl.item() if torch.is_tensor(loss_cl) else 0.0
+            total_loss_contrastive += cl_val
+            recent_loss_text.append(lt.item())
+            recent_loss_mag.append(lm.item())
+            recent_loss_contrastive.append(cl_val)
 
-            if totals["n"] % 20 == 0:
-                ma_mse = sum(recent_mse) / len(recent_mse)
-                ma_reg = sum(recent_reg) / len(recent_reg)
+            text_masked = labels_t.view(-1) != -100
+            if text_masked.any():
+                preds = text_logits.detach().view(
+                    -1, config.vocab_size)[text_masked].argmax(-1)
+                total_correct += (preds == labels_t.view(-1)[text_masked]).sum().item()
+                total_masked += text_masked.sum().item()
+
+            n_batches += 1
+
+            if n_batches % 20 == 0:
+                ma_lt = sum(recent_loss_text) / len(recent_loss_text)
+                ma_lm = sum(recent_loss_mag) / len(recent_loss_mag)
+                ma_cl = sum(recent_loss_contrastive) / len(recent_loss_contrastive)
                 if training:
-                    pbar.set_postfix(
-                        mse=f"{ma_mse:.4f}", reg=f"{ma_reg:.4f}",
-                        lr=f"{optimizer.param_groups[0]['lr']:.2e}")
+                    agg_lr = optimizer.param_groups[0]["lr"]
+                    dec_lr = optimizer.param_groups[1]["lr"]
+                    postfix = dict(
+                        text=f"{ma_lt:.3f}", mag=f"{ma_lm:.3f}",
+                        agg_lr=f"{agg_lr:.2e}", dec_lr=f"{dec_lr:.2e}")
+                    if contrastive_lambda > 0:
+                        postfix["cl"] = f"{ma_cl:.3f}"
+                    pbar.set_postfix(**postfix)
                 else:
-                    pbar.set_postfix(mse=f"{ma_mse:.4f}", reg=f"{ma_reg:.4f}")
+                    pbar.set_postfix(
+                        text=f"{ma_lt:.3f}", mag=f"{ma_lm:.3f}")
 
-        if training and accum % args.grad_accum_steps != 0:
+        if training and accum_count % args.grad_accum_steps != 0:
             torch.nn.utils.clip_grad_norm_(
-                aggregator.parameters(), args.max_grad_norm)
+                list(aggregator.parameters()) +
+                list(decoder.parameters()),
+                args.max_grad_norm)
             optimizer.step()
             scheduler.step()
             optimizer.zero_grad()
+
     finally:
         torch.set_grad_enabled(prev_grad)
         random.setstate(rng_state)
 
-    n = max(totals["n"], 1)
+    avg_loss = total_loss / max(n_batches, 1)
+    avg_lt = total_loss_text / max(n_batches, 1)
+    avg_lm = total_loss_mag / max(n_batches, 1)
+    avg_cl = total_loss_contrastive / max(n_batches, 1)
+    acc = total_correct / max(total_masked, 1)
+
     return {
-        "loss": totals["loss"] / n,
-        "mse": totals["mse"] / n,
-        "reg": totals["reg"] / n,
-        "n_batches": totals["n"],
+        "loss": avg_loss,
+        "loss_text": avg_lt,
+        "loss_mag": avg_lm,
+        "loss_contrastive": avg_cl,
+        "text_acc": acc,
+        "n_batches": n_batches,
     }
 
 
-# ─── Main ──────────────────────────────────────────────────────────────────
+# --- Dry Run (CPU-only, no model) ---
+
+def _dry_run(args):
+    random.seed(args.seed)
+
+    tok_info = get_token_info(PRETRAINED_ID)
+    cls_id = tok_info["cls_id"]
+    sep_id = tok_info["sep_id"]
+    nl_ids = tok_info["newline_ids"]
+
+    print(f"Loading documents from {args.data}...")
+    documents = torch.load(args.data, map_location="cpu", weights_only=False)
+    train_docs, val_docs = split_documents(documents, args.val_ratio)
+    del documents
+    print(f"  {len(train_docs)} train, {len(val_docs)} val documents")
+
+    for split_name, docs in [("Train", train_docs), ("Val", val_docs)]:
+        print(f"\n--- {split_name} ---")
+
+        all_enc_chunks = []
+        all_dec_chunks = []
+        doc_enc_spans = {}
+
+        for doc_idx, doc in enumerate(docs):
+            content_len = len(doc["input_ids"]) - 2
+            if content_len < 1:
+                continue
+            boundaries = get_boundaries(doc["input_ids"], nl_ids)
+
+            enc_target = random.randint(CHUNK_MIN, CHUNK_MAX)
+            enc_spans = chunk_spans(content_len, boundaries, lambda: enc_target)
+            doc_enc_spans[doc_idx] = enc_spans
+
+            for ci, (s, e) in enumerate(enc_spans):
+                chunk = extract_chunk(doc, s, e, cls_id, sep_id)
+                chunk["doc_idx"] = doc_idx
+                chunk["chunk_idx"] = ci
+                all_enc_chunks.append(chunk)
+
+            n_cls = len(enc_spans)
+            dec_spans = chunk_spans(
+                content_len, boundaries,
+                lambda: random.randint(CHUNK_MIN, CHUNK_MAX))
+            for ci, (s, e) in enumerate(dec_spans):
+                chunk = extract_chunk(doc, s, e, cls_id, sep_id)
+                chunk["doc_idx"] = doc_idx
+                chunk["n_cls"] = n_cls
+                all_dec_chunks.append(chunk)
+
+        n_enc = len(all_enc_chunks)
+        n_dec = len(all_dec_chunks)
+        avg_enc = sum(c["seq_length"] for c in all_enc_chunks) / max(n_enc, 1)
+        avg_dec = sum(c["seq_length"] for c in all_dec_chunks) / max(n_dec, 1)
+        print(f"  Chunks: {n_enc} encoder (avg {avg_enc:.0f}), "
+              f"{n_dec} decoder (avg {avg_dec:.0f})")
+
+        avg_cls_per_doc = n_enc / max(len(doc_enc_spans), 1)
+        batch_budget = (DEC_COST_WEIGHT * args.decoder_token_budget
+                        + AGG_COST_WEIGHT * avg_cls_per_doc)
+        print(f"  Batch budget: {batch_budget:.0f} "
+              f"(avg {avg_cls_per_doc:.1f} CLS/doc)")
+        dec_batches = form_batches_2d(all_dec_chunks, batch_budget)
+        print(f"  {len(dec_batches)} decoder batches")
+
+        # Padding waste
+        total_dec_useful = total_dec_padded = 0
+        total_agg_useful = total_agg_padded = 0
+        for batch in dec_batches:
+            max_dec = max(c["seq_length"] for c in batch)
+            total_dec_useful += sum(c["seq_length"] for c in batch)
+            total_dec_padded += max_dec * len(batch)
+            batch_docs = {}
+            for c in batch:
+                batch_docs[c["doc_idx"]] = c["n_cls"]
+            max_cls = max(batch_docs.values())
+            total_agg_useful += sum(batch_docs.values())
+            total_agg_padded += max_cls * len(batch_docs)
+        dec_waste = 1.0 - total_dec_useful / max(total_dec_padded, 1)
+        agg_waste = 1.0 - total_agg_useful / max(total_agg_padded, 1)
+        weighted_waste = (
+            (DEC_COST_WEIGHT * (total_dec_padded - total_dec_useful)
+             + AGG_COST_WEIGHT * (total_agg_padded - total_agg_useful))
+            / max(DEC_COST_WEIGHT * total_dec_padded
+                  + AGG_COST_WEIGHT * total_agg_padded, 1)
+        )
+        print(f"  Padding waste: decoder {dec_waste:.1%}, "
+              f"aggregator {agg_waste:.1%}, "
+              f"weighted {weighted_waste:.1%}")
+
+        avg_docs, min_docs, max_docs, n_cl, n_total = \
+            evaluate_contrastive_positives(dec_batches)
+        print(f"  Contrastive positives: {avg_docs:.1f} avg docs/batch "
+              f"(min {min_docs}, max {max_docs}), "
+              f"{n_cl}/{n_total} batches with >=2 docs")
+
+
+# --- Main ---
 
 def main():
-    parser = argparse.ArgumentParser(description="Latent-MLM CLS aggregator training")
+    parser = argparse.ArgumentParser(description="Train CLS Aggregator")
     parser.add_argument("--data", default="mlm_data/documents.pt")
     parser.add_argument("--checkpoint",
                         default="checkpoints/t5_cls/checkpoint_epoch5/full_model.pt")
-    parser.add_argument("--output_dir", default="checkpoints/cls_aggregator_latentmlm")
-    parser.add_argument("--cls_cache_dir", default=None,
-                        help="Where to read/write CLS caches. "
-                             "Defaults to {output_dir}/cls_cache.")
+    parser.add_argument("--output_dir", default="checkpoints/cls_aggregator")
     parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--num_cached_epochs", type=int, default=5,
-                        help="Number of distinct CLS caches to precompute. "
-                             "Epoch e uses cache (e %% num_cached_epochs), so "
-                             "epochs cycle through the precomputed shards.")
-    parser.add_argument("--lr", type=float, default=3e-4,
-                        help="AdamW LR for 1D params (norms, mask_token).")
-    parser.add_argument("--muon_lr", type=float, default=0.02,
-                        help="Muon LR for 2D hidden matrices.")
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--decoder_lr", type=float, default=2e-5)
     parser.add_argument("--warmup_steps", type=int, default=500)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--encoder_token_budget", type=int, default=32768)
-    parser.add_argument("--cls_token_budget", type=int, default=16384,
-                        help="Per-batch cap on padded CLS tokens (B × max_n_cls).")
+    parser.add_argument("--decoder_token_budget", type=int, default=16384)
     parser.add_argument("--grad_accum_steps", type=int, default=1)
-    parser.add_argument("--mask_prob", type=float, default=0.2)
-    parser.add_argument("--min_mask", type=int, default=2)
-    parser.add_argument("--sigreg_lambda", type=float, default=1.0)
+    parser.add_argument("--mask_prob_min", type=float, default=0.15)
+    parser.add_argument("--mask_prob_max", type=float, default=0.85)
     parser.add_argument("--val_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--agg_layers", type=int, default=12)
+    # Aggregator hyperparams
+    parser.add_argument("--agg_layers", type=int, default=6)
     parser.add_argument("--agg_heads", type=int, default=16)
     parser.add_argument("--agg_hidden", type=int, default=768)
-    parser.add_argument("--agg_dropout", type=float, default=0.2)
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--agg_dropout", type=float, default=0.1)
+    parser.add_argument("--contrastive_lambda", type=float, default=1,
+                        help="Weight for contrastive loss (0 to disable)")
+    parser.add_argument("--contrastive_temp", type=float, default=0.05,
+                        help="InfoNCE temperature")
+    parser.add_argument("--compile", action="store_true",
+                        help="Use torch.compile for kernel fusion")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Only compute chunking/batching stats (no model, no GPU)")
     args = parser.parse_args()
+
+    if args.dry_run:
+        _dry_run(args)
+        return
 
     rank, world_size = setup_distributed()
     device = torch.device("cuda", rank)
@@ -564,31 +796,28 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
+
     rprint(rank, f"Device: {device} (world_size={world_size})")
 
-    os.makedirs(args.output_dir, exist_ok=True)
-    if args.cls_cache_dir is None:
-        args.cls_cache_dir = os.path.join(args.output_dir, "cls_cache")
-    os.makedirs(args.cls_cache_dir, exist_ok=True)
+    # Load T5 model (encoder frozen, decoder trainable)
+    rprint(rank, f"\nLoading T5 model from {args.checkpoint}...")
+    model, config = load_t5_model(args.checkpoint, device, rank=rank)
 
-    # Defer loading the T5 encoder: needed only if the CLS cache is missing.
-    model = None
-
-    def ensure_encoder():
-        nonlocal model
-        if model is None:
-            rprint(rank, f"\nLoading T5 encoder from {args.checkpoint}...")
-            model, _ = load_encoder(args.checkpoint, device, rank=rank)
-        return model
+    decoder = model.decoder
+    if args.compile:
+        rprint(rank, "Compiling decoder with torch.compile...")
+        decoder = torch.compile(decoder, dynamic=True)
 
     tok_info = get_token_info(PRETRAINED_ID)
 
+    # Load documents
     rprint(rank, f"\nLoading documents from {args.data}...")
     documents = torch.load(args.data, map_location="cpu", weights_only=False)
     train_docs, val_docs = split_documents(documents, args.val_ratio)
     del documents
     rprint(rank, f"  {len(train_docs)} train, {len(val_docs)} val documents")
 
+    # Build aggregator
     aggregator = CLSAggregator(
         hidden_size=args.agg_hidden,
         num_heads=args.agg_heads,
@@ -598,135 +827,96 @@ def main():
     n_agg = sum(p.numel() for p in aggregator.parameters()) / 1e6
     rprint(rank, f"\nAggregator: {n_agg:.1f}M params")
 
-    if args.compile:
-        rprint(rank, "Compiling aggregator with torch.compile...")
-        aggregator = torch.compile(aggregator, dynamic=True)
-
+    # Wrap trainable modules in DDP
     if world_size > 1:
         aggregator = DDP(aggregator, device_ids=[rank])
+        decoder = DDP(decoder, device_ids=[rank])
 
-    # Muon for 2D hidden matrices (Wqkv, Wo, w_gate/up/down).
-    # AdamW for the rest (LayerNorm params, mask_token).
-    muon_params = [p for p in aggregator.parameters()
-                   if p.requires_grad and p.ndim == 2]
-    adamw_params = [p for p in aggregator.parameters()
-                    if p.requires_grad and p.ndim != 2]
+    # Optimizer & schedule (separate LR for decoder)
+    optimizer = torch.optim.AdamW([
+        {"params": aggregator.parameters(), "lr": args.lr},
+        {"params": decoder.parameters(), "lr": args.decoder_lr},
+    ], weight_decay=args.weight_decay)
+
+    total_content = sum(len(d["input_ids"]) - 2 for d in train_docs)
+    est_batches = total_content / args.decoder_token_budget
+    total_steps = int(est_batches * args.epochs / args.grad_accum_steps)
+
+    scheduler = get_cosine_schedule(optimizer, args.warmup_steps, total_steps)
     rprint(rank,
-           f"Optimizer: Muon ({sum(p.numel() for p in muon_params)/1e6:.1f}M params) "
-           f"+ AdamW ({sum(p.numel() for p in adamw_params)/1e6:.2f}M params)")
-    optimizer = CombinedOptimizer([
-        Muon(muon_params, lr=args.muon_lr, momentum=0.95,
-             weight_decay=args.weight_decay),
-        torch.optim.AdamW(adamw_params, lr=args.lr,
-                          weight_decay=args.weight_decay),
-    ])
+           f"Estimated ~{est_batches:.0f} batches/epoch, {total_steps} total steps")
 
-    # ─── Precompute all CLS caches upfront (parallel across ranks) ─────
-    K = args.num_cached_epochs
-    rprint(rank, f"\nPrecomputing CLS caches (K={K}, train+val)...")
-    any_missing = False
-    for k in range(K):
-        for tr_flag in (True, False):
-            if not os.path.exists(cache_path_for(args, k, tr_flag)):
-                any_missing = True
-                break
-        if any_missing:
-            break
-    if any_missing:
-        ensure_encoder()
-    for k in range(K):
-        for tr_flag, docs in ((True, train_docs), (False, val_docs)):
-            tag = "train" if tr_flag else "val"
-            rprint(rank, f"  [cache {k+1}/{K}, {tag}]")
-            ensure_cls_cache(k, tr_flag, model, docs, args, tok_info,
-                             device, rank, world_size)
-    # Encoder no longer needed — free its memory for the rest of training.
-    if model is not None:
-        del model
-        model = None
-        torch.cuda.empty_cache()
-        rprint(rank, "  T5 encoder freed; entering training loop.")
-
-    # ─── Exact step count from precomputed caches ───────────────────────
-    # form_doc_batches is deterministic in length given doc_n_chunks and
-    # budget (only the post-sort shuffle is random), so we can count the
-    # true number of optimizer steps per epoch.
-    per_cache_batches = []
-    for k in range(K):
-        cache = torch.load(cache_path_for(args, k, True),
-                           map_location="cpu", weights_only=False)
-        dn = {d: t.shape[0] for d, t in cache.items()}
-        n_b = len(form_doc_batches(dn, args.cls_token_budget))
-        # DDP shards batches[rank::world_size]; rank 0 gets ceil.
-        n_b_local = (n_b + world_size - 1) // world_size
-        per_cache_batches.append(n_b_local)
-        del cache
-    total_batches = sum(per_cache_batches[e % K] for e in range(args.epochs))
-    total_steps = math.ceil(total_batches / args.grad_accum_steps)
-    warmup_steps = min(args.warmup_steps, max(1, total_steps // 10))
-    scheduler = get_cosine_schedule(optimizer, warmup_steps, total_steps)
-    rprint(rank, f"Batches/epoch (per cache): {per_cache_batches}, "
-                 f"{total_steps} total steps, {warmup_steps} warmup")
-
+    # Resume
     start_epoch = 0
-    resume_best_val = float("inf")
+    os.makedirs(args.output_dir, exist_ok=True)
+
     if args.resume:
-        best = os.path.join(args.output_dir, "best.pt")
-        if os.path.exists(best):
-            ckpt = torch.load(best, map_location="cpu", weights_only=False)
-            agg_unwrap = aggregator.module if isinstance(aggregator, DDP) else aggregator
+        latest = os.path.join(args.output_dir, "latest.pt")
+        if os.path.exists(latest):
+            ckpt = torch.load(latest, map_location="cpu", weights_only=False)
+            agg_unwrap = (aggregator.module if isinstance(aggregator, DDP)
+                          else aggregator)
             agg_unwrap.load_state_dict(ckpt["aggregator"])
+            if "decoder" in ckpt:
+                model.decoder.load_state_dict(ckpt["decoder"])
             optimizer.load_state_dict(ckpt["optimizer"])
             scheduler.load_state_dict(ckpt["scheduler"])
             start_epoch = ckpt["epoch"] + 1
-            resume_best_val = ckpt.get("val_metrics", {}).get("loss", float("inf"))
-            rprint(rank, f"Resumed from epoch {start_epoch} "
-                         f"(best val loss so far: {resume_best_val:.4f})")
+            rprint(rank, f"Resumed from epoch {start_epoch}")
             del ckpt
 
-    best_val_loss = resume_best_val
+    # Training loop
     try:
         for epoch in range(start_epoch, args.epochs):
-            rprint(rank, f"\n{'='*70}\nEpoch {epoch + 1}/{args.epochs} "
-                         f"(cache idx {epoch % K})\n{'='*70}")
+            rprint(rank, f"\n{'='*70}")
+            rprint(rank, f"Epoch {epoch + 1}/{args.epochs}")
+            rprint(rank, f"{'='*70}")
 
             t0 = time.time()
-            tr = run_epoch(aggregator, optimizer, scheduler,
-                           device, epoch, args, training=True,
-                           rank=rank, world_size=world_size)
+            train_m = run_epoch(
+                aggregator, decoder, model, train_docs, optimizer, scheduler,
+                device, epoch, args, config, tok_info, training=True,
+                rank=rank, world_size=world_size)
             t_train = time.time() - t0
-            rprint(rank, f"\n  Train: loss={tr['loss']:.4f} "
-                         f"mse={tr['mse']:.4f} reg={tr['reg']:.4f} "
-                         f"[{t_train:.0f}s]")
+
+            cl_str = (f", cl={train_m['loss_contrastive']:.4f}"
+                      if args.contrastive_lambda > 0 else "")
+            rprint(rank,
+                   f"\n  Train: loss={train_m['loss']:.4f} "
+                   f"(text={train_m['loss_text']:.4f}, "
+                   f"mag={train_m['loss_mag']:.4f}{cl_str}) "
+                   f"acc={train_m['text_acc']:.1%} [{t_train:.0f}s]")
 
             t0 = time.time()
-            va = run_epoch(aggregator, optimizer, scheduler,
-                           device, epoch, args, training=False,
-                           rank=rank, world_size=world_size)
+            val_m = run_epoch(
+                aggregator, decoder, model, val_docs, optimizer, scheduler,
+                device, epoch, args, config, tok_info, training=False,
+                rank=rank, world_size=world_size)
             t_val = time.time() - t0
-            rprint(rank, f"  Val:   loss={va['loss']:.4f} "
-                         f"mse={va['mse']:.4f} reg={va['reg']:.4f} "
-                         f"[{t_val:.0f}s]")
+
+            rprint(rank,
+                   f"  Val:   loss={val_m['loss']:.4f} "
+                   f"(text={val_m['loss_text']:.4f}, "
+                   f"mag={val_m['loss_mag']:.4f}) "
+                   f"acc={val_m['text_acc']:.1%} [{t_val:.0f}s]")
 
             if rank == 0:
-                agg_unwrap = aggregator.module if isinstance(aggregator, DDP) else aggregator
+                agg_unwrap = (aggregator.module if isinstance(aggregator, DDP)
+                              else aggregator)
                 ckpt = {
                     "aggregator": agg_unwrap.state_dict(),
+                    "decoder": model.decoder.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "epoch": epoch,
-                    "train_metrics": tr,
-                    "val_metrics": va,
+                    "train_metrics": train_m,
+                    "val_metrics": val_m,
                     "args": vars(args),
                 }
-                if va["loss"] < best_val_loss:
-                    best_val_loss = va["loss"]
-                    torch.save(ckpt, os.path.join(args.output_dir, "best.pt"))
-                    rprint(rank, f"  New best (val loss={va['loss']:.4f}); "
-                                 f"saved best.pt")
-                else:
-                    rprint(rank, f"  Val loss {va['loss']:.4f} ≥ best "
-                                 f"{best_val_loss:.4f}; checkpoint not saved.")
+                torch.save(ckpt, os.path.join(args.output_dir, "latest.pt"))
+                torch.save(ckpt, os.path.join(
+                    args.output_dir, f"epoch_{epoch + 1}.pt"))
+                rprint(rank, f"  Saved checkpoint: epoch_{epoch + 1}.pt")
 
             if world_size > 1:
                 dist.barrier()

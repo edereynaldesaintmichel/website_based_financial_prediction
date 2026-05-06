@@ -40,7 +40,7 @@ from financial_bert import (
 from chunk_utils import (
     get_token_info, get_boundaries, chunk_spans, extract_chunk, pad_and_collate,
 )
-from cls_aggregator_training_pipeline.muon import Muon, CombinedOptimizer
+from cls_aggregator_jepa.muon import Muon, CombinedOptimizer
 from split_utils import split_documents
 
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
