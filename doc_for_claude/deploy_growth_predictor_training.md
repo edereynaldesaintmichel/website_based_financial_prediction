@@ -2,18 +2,24 @@
 
 Trains a small regression head (and optionally fine-tunes the aggregator) on
 top of the pre-computed chunk-level CLS embeddings produced by the aggregator
-pipeline. The JEPA-trained `CLSAggregator` emits per-position outputs
-`(B, N, D)`; `GrowthPredictor` mean-pools over valid positions to get a
-document embedding, then regresses a 5-year growth rate (MSE loss). No
-encoder runs at train time — all inputs come from cached CLS tensors on HF.
+pipeline. Two aggregator architectures are supported:
+
+- **JEPA** (`train_jepa.py`): The JEPA-trained `CLSAggregator` emits
+  per-position outputs `(B, N, D)`; `GrowthPredictor` mean-pools over valid
+  positions to get a document embedding, then regresses growth rate.
+- **CLS-token** (`train.py`): The CLS-token `CLSAggregator` prepends a
+  learnable CLS token and returns `(B, D)` directly; `GrowthPredictorCLS`
+  passes this through the regression head.
+
+Both share the same CLS cache files (encoder outputs, not aggregator outputs).
+No encoder runs at train time — all inputs come from cached CLS tensors on HF.
 
 ## Prerequisites
 
 - `HF_TOKEN` with read access to the `edereynal/financial_prediction`
   dataset. Read is needed to pull `documents.pt`, `documents_base2021.pt`,
-  the JEPA-trained aggregator checkpoint, and the CLS cache shards produced
-  by the aggregator pipeline. Write is only needed if you plan to upload
-  the trained predictor back to HF.
+  the aggregator checkpoints, and the CLS cache shards. Write is only needed
+  if you plan to upload the trained predictor back to HF.
 
 ## Steps
 
@@ -45,9 +51,11 @@ encoder runs at train time — all inputs come from cached CLS tensors on HF.
    - `/workspace/data/documents.pt` (2018 train fold, growth rates embedded)
    - `/workspace/data/documents_base2021.pt` (2021 validation fold, growth rates embedded)
    - `/workspace/data/aggregator/aggregator_jepa.pt` (JEPA-trained weights)
+   - `/workspace/data/aggregator/aggregator.pt` (CLS-token aggregator weights)
    - `/workspace/data/aggregator/cls_cache/cls_cache_{train,val}_epoch{0..4}.pt`
-   - Symlinks under `/workspace/data/growth_predictor/` pointing at each
-     cache shard, so `ensure_cache()` finds them locally without touching HF.
+   - Symlinks under `/workspace/data/growth_predictor/` and
+     `/workspace/data/growth_predictor_cls/` pointing at each cache shard,
+     so `ensure_cache()` finds them locally without touching HF.
 
 3. **Check GPUs**:
    ```
@@ -65,13 +73,15 @@ encoder runs at train time — all inputs come from cached CLS tensors on HF.
    - If OOM during the forward pass, halve `--cls-budget` and bump
      `--grad-accum-steps`.
 
-5. **Training command** (user runs in their SSH session — do NOT run yourself).
+5. **Training commands** (user runs in their SSH session — do NOT run yourself).
    All commands assume `source /venv/main/bin/activate` has been run.
+
+   ### JEPA aggregator (`train_jepa.py`)
 
    **Frozen aggregator (train head only):**
    ```
    cd /workspace/website_based_financial_prediction && python \
-       -m final_training_pipeline.train \
+       -m final_training_pipeline.train_jepa \
        --data /workspace/data/documents.pt \
        --aggregator-checkpoint /workspace/data/aggregator/aggregator_jepa.pt \
        --output-dir /workspace/data/growth_predictor \
@@ -84,7 +94,7 @@ encoder runs at train time — all inputs come from cached CLS tensors on HF.
    **Trainable aggregator (fine-tune aggregator + head):**
    ```
    cd /workspace/website_based_financial_prediction && python \
-       -m final_training_pipeline.train \
+       -m final_training_pipeline.train_jepa \
        --data /workspace/data/documents.pt \
        --aggregator-checkpoint /workspace/data/aggregator/aggregator_jepa.pt \
        --output-dir /workspace/data/growth_predictor \
@@ -98,9 +108,41 @@ encoder runs at train time — all inputs come from cached CLS tensors on HF.
        --compile
    ```
 
-   Pointing `--output-dir` at `/workspace/data/growth_predictor` means the
-   cache symlinks created by `setup.sh` are found immediately, and no HF
-   download happens at epoch boundaries.
+   ### CLS-token aggregator (`train.py`)
+
+   **Frozen aggregator (train head only):**
+   ```
+   cd /workspace/website_based_financial_prediction && python \
+       -m final_training_pipeline.train \
+       --data /workspace/data/documents.pt \
+       --aggregator-checkpoint /workspace/data/aggregator/aggregator.pt \
+       --output-dir /workspace/data/growth_predictor_cls \
+       --cls-budget 2048 \
+       --lr 1e-4 \
+       --epochs 10 \
+       --compile
+   ```
+
+   **Trainable aggregator (fine-tune aggregator + head):**
+   ```
+   cd /workspace/website_based_financial_prediction && python \
+       -m final_training_pipeline.train \
+       --data /workspace/data/documents.pt \
+       --aggregator-checkpoint /workspace/data/aggregator/aggregator.pt \
+       --output-dir /workspace/data/growth_predictor_cls \
+       --cls-budget 2048 \
+       --lr 1e-4 \
+       --train-aggregator \
+       --aggregator-lr 1e-6 \
+       --regularization \
+       --reg-lambda 0.1 \
+       --epochs 10 \
+       --compile
+   ```
+
+   Pointing `--output-dir` at the matching data directory means the cache
+   symlinks created by `setup.sh` are found immediately, and no HF download
+   happens at epoch boundaries.
 
 6. **CLS cache alignment.** Caches are `dict[doc_idx → Tensor(n_chunks, D)]`
    where `doc_idx` is the position in `split_documents(documents.pt,
@@ -115,18 +157,24 @@ encoder runs at train time — all inputs come from cached CLS tensors on HF.
 7. **Retrieve the predictor checkpoint** after training — either `rsync`
    back locally, or push to HF:
    ```
+   # JEPA variant:
    hf upload edereynal/financial_prediction \
        /workspace/data/growth_predictor/checkpoint_best/full_model.pt \
        growth_predictor/full_model.pt --repo-type dataset
+
+   # CLS-token variant:
+   hf upload edereynal/financial_prediction \
+       /workspace/data/growth_predictor_cls/checkpoint_best/full_model.pt \
+       growth_predictor_cls/full_model.pt --repo-type dataset
    ```
 
 ## Resuming
 
 If training is interrupted, re-run the same command with
-`--resume-from /workspace/data/growth_predictor/checkpoint_latest`. A
-periodic checkpoint is saved every `--checkpoint-minutes` (default 30).
-If only `checkpoint_best` exists (no periodic save yet), use that instead.
-The checkpoint restores predictor weights + optimizer + scheduler state.
+`--resume-from <output-dir>/checkpoint_latest`. A periodic checkpoint is
+saved every `--checkpoint-minutes` (default 30). If only `checkpoint_best`
+exists (no periodic save yet), use that instead. The checkpoint restores
+predictor weights + optimizer + scheduler state.
 
 ## Notes
 
@@ -135,12 +183,12 @@ The checkpoint restores predictor weights + optimizer + scheduler state.
 - Optimizer is `AdamW` with separate param groups for head (`--lr`) and, if
   `--train-aggregator` is set, aggregator (`--aggregator-lr`, default `1e-6`).
   Cosine schedule with `--warmup-ratio` warmup.
-- `--regularization` adds MSE between the current aggregator's mean-pooled
-  document embedding and a reference embedding computed once at startup from
-  the initial aggregator weights — keeps the aggregator close to its
-  JEPA-trained representation while the head trains.
-- Training stops when the cosine LR schedule reaches zero, even if not all
-  epochs are completed.
+- `--regularization` adds MSE between the current aggregator's document
+  embedding and a reference embedding computed once at startup from the
+  initial aggregator weights — keeps the aggregator close to its
+  pre-trained representation while the head trains. For the JEPA variant
+  this mean-pools per-position outputs; for the CLS-token variant it
+  compares the CLS outputs directly.
 - Growth rates are embedded directly in `documents.pt` (and
   `documents_base2021.pt`). To refresh them, rebuild the `.pt` files with
   `prepare_dataset.py --growth_rates <path>` and re-upload to HF.
@@ -177,9 +225,11 @@ cd /workspace/website_based_financial_prediction && python \
     --encoder-token-budget 32768
 ```
 
-**Step 2: run walk-forward evaluation.**
+**Step 2: run walk-forward evaluation.** Use `--aggregator-type` to match
+the checkpoint being evaluated.
 
 ```
+# JEPA variant:
 cd /workspace/website_based_financial_prediction && python \
     -m final_training_pipeline.walk_forward_eval \
     --checkpoint /workspace/data/growth_predictor/checkpoint_best/full_model.pt \
@@ -188,9 +238,22 @@ cd /workspace/website_based_financial_prediction && python \
     --cls-cache-2018-train /workspace/data/growth_predictor/cls_cache_train_epoch0.pt \
     --cls-cache-2018-val /workspace/data/growth_predictor/cls_cache_val_epoch0.pt \
     --cls-cache-2021 /workspace/data/cls_cache_2021.pt \
-    --cls-budget 2048
+    --cls-budget 2048 \
+    --aggregator-type jepa
+
+# CLS-token variant:
+cd /workspace/website_based_financial_prediction && python \
+    -m final_training_pipeline.walk_forward_eval \
+    --checkpoint /workspace/data/growth_predictor_cls/checkpoint_best/full_model.pt \
+    --data-2018 /workspace/data/documents.pt \
+    --data-2021 /workspace/data/documents_base2021.pt \
+    --cls-cache-2018-train /workspace/data/growth_predictor_cls/cls_cache_train_epoch0.pt \
+    --cls-cache-2018-val /workspace/data/growth_predictor_cls/cls_cache_val_epoch0.pt \
+    --cls-cache-2021 /workspace/data/cls_cache_2021.pt \
+    --cls-budget 2048 \
+    --aggregator-type cls
 ```
 
 This fits a linear domain adaptation (2021 embeddings → 2018 embedding
-space), feeds through the trained head, and reports MSE/MAE/R^2 against
+space), feeds through the trained head, and reports MSE/MAE/R² against
 three baselines (median, naive persistence, mean reversion).

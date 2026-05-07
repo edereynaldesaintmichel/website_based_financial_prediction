@@ -1,28 +1,15 @@
 """
 Training script for growth rate prediction from document embeddings.
+Same as train_jepa.py but uses the CLS-token aggregator from
+cls_aggregator_training_pipeline instead of the JEPA aggregator.
 
-The CLS embeddings are pre-computed and cached in the HuggingFace dataset
-`edereynal/financial_prediction` under `aggregator/cls_cache/` (produced by
-cls_aggregator_training_pipeline/train.py). Cache files are:
-
-    cls_cache_{train,val}_epoch{0..N-1}.pt
-
-Each file is a dict: {doc_idx -> Tensor(n_chunks, D)} where `doc_idx` is the
-position of the document in the corresponding split of `documents.pt`, with
-the same `split_utils.split_documents` used by both pipelines.
-
-Pipeline:
-1. Load documents.pt (which already contains growth_rate per document), apply
-   the same train/val split as the aggregator pipeline, and build a
-   {doc_idx -> growth_rate} table per split.
-2. Each epoch: load (or download from HF) the epoch's CLS cache, align with
-   growth rates, form batches, forward through GrowthPredictor.
-3. Train with MSE + optional aggregator-output regularization.
+The CLS caches are the same format (produced by the encoder, not the
+aggregator), so both pipelines share the same cache files.
 
 Usage:
-    python -m final_training_pipeline.train \\
-        --data mlm_data/documents.pt \\
-        --aggregator-checkpoint checkpoints/cls_aggregator/checkpoint_epoch10/aggregator.pt
+    python -m final_training_pipeline.train \
+        --data mlm_data/documents.pt \
+        --aggregator-checkpoint checkpoints/cls_aggregator/latest.pt
 """
 import argparse
 import math
@@ -39,14 +26,14 @@ from tqdm import tqdm
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from split_utils import split_documents
-from final_training_pipeline.model import GrowthPredictor
-from cls_aggregator_jepa.aggregator import CLSAggregator
+from final_training_pipeline.model import GrowthPredictorCLS
+from cls_aggregator_training_pipeline.aggregator import CLSAggregator
 
 
 HF_REPO_ID = "edereynal/financial_prediction"
 HF_REPO_TYPE = "dataset"
 HF_CACHE_PREFIX = "aggregator/cls_cache"
-NUM_CACHED_EPOCHS = 5  # matches cls_aggregator_training_pipeline default
+NUM_CACHED_EPOCHS = 5
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +41,6 @@ NUM_CACHED_EPOCHS = 5  # matches cls_aggregator_training_pipeline default
 # ---------------------------------------------------------------------------
 
 def build_idx_to_rate(split_docs):
-    """Map {doc_idx -> growth_rate} for docs with a valid (non-NaN) growth_rate."""
     idx_to_rate = {}
     for i, doc in enumerate(split_docs):
         rate = doc.get("growth_rate", float("nan"))
@@ -69,7 +55,6 @@ def build_idx_to_rate(split_docs):
 
 def build_predictor(aggregator_checkpoint, hidden_size, train_aggregator,
                     num_heads=16, num_layers=6, ffn_mult=4, dropout=0.3):
-    """Build GrowthPredictor and load aggregator weights."""
     aggregator = CLSAggregator(
         hidden_size=hidden_size,
         num_heads=num_heads,
@@ -103,10 +88,10 @@ def build_predictor(aggregator_checkpoint, hidden_size, train_aggregator,
     else:
         print("  Aggregator: trainable")
 
-    predictor = GrowthPredictor(aggregator=aggregator, hidden_size=hidden_size)
+    predictor = GrowthPredictorCLS(aggregator=aggregator, hidden_size=hidden_size)
     n_head = sum(p.numel() for p in predictor.head.parameters()) / 1e6
     n_agg = sum(p.numel() for p in predictor.aggregator.parameters()) / 1e6
-    print(f"  GrowthPredictor: aggregator {n_agg:.1f}M, head {n_head:.2f}M")
+    print(f"  GrowthPredictorCLS: aggregator {n_agg:.1f}M, head {n_head:.2f}M")
     return predictor
 
 
@@ -119,7 +104,6 @@ def cache_filename(split, epoch_idx):
 
 
 def ensure_cache(output_dir, split, epoch_idx):
-    """Return local path to cache file, downloading from HF if missing."""
     fname = cache_filename(split, epoch_idx)
     local = os.path.join(output_dir, fname)
     if os.path.exists(local):
@@ -133,7 +117,6 @@ def ensure_cache(output_dir, split, epoch_idx):
         repo_type=HF_REPO_TYPE,
         filename=repo_path,
     )
-    # Symlink into output_dir for quick subsequent lookups.
     os.makedirs(output_dir, exist_ok=True)
     try:
         if os.path.islink(local) or os.path.exists(local):
@@ -145,7 +128,6 @@ def ensure_cache(output_dir, split, epoch_idx):
 
 
 def load_cls_cache(output_dir, split, epoch_idx):
-    """Load a pre-computed CLS cache file. Returns dict[doc_idx -> Tensor(n, D)]."""
     path = ensure_cache(output_dir, split, epoch_idx)
     return torch.load(path, map_location="cpu", weights_only=False)
 
@@ -154,10 +136,7 @@ def load_cls_cache(output_dir, split, epoch_idx):
 # Align cache with growth rates
 # ---------------------------------------------------------------------------
 
-
-
 def align_cache_with_rates(cls_cache, idx_to_rate):
-    """Intersect cache keys with rated docs; return ordered lists."""
     keys = sorted(k for k in cls_cache if k in idx_to_rate)
     doc_cls = [cls_cache[k] for k in keys]
     doc_rates = [idx_to_rate[k] for k in keys]
@@ -169,7 +148,6 @@ def align_cache_with_rates(cls_cache, idx_to_rate):
 # ---------------------------------------------------------------------------
 
 def form_doc_batches(doc_cls, doc_rates, cls_budget, shuffle=True):
-    """Greedily pack up to cls_budget total CLS tokens per batch."""
     indices = sorted(range(len(doc_cls)), key=lambda i: doc_cls[i].shape[0])
 
     batches_indices = []
@@ -218,15 +196,10 @@ def form_doc_batches(doc_cls, doc_rates, cls_budget, shuffle=True):
 # Per-(split, cache_epoch) batch cache
 # ---------------------------------------------------------------------------
 
-_BATCH_CACHE = {}  # (split, cache_epoch) -> list of (cls_tokens, attn_mask, targets)
+_BATCH_CACHE = {}
 
 
 def prepare_batches(args, split, cache_epoch, idx_to_rate):
-    """Load+align+form batches for one cache_epoch, cached across training epochs.
-
-    Returned list uses shuffle=False; callers shuffle a copy of the list order
-    when training. Subsequent calls for the same (split, cache_epoch) are O(1).
-    """
     key = (split, cache_epoch)
     cached = _BATCH_CACHE.get(key)
     if cached is not None:
@@ -248,13 +221,11 @@ def prepare_batches(args, split, cache_epoch, idx_to_rate):
 
 
 # ---------------------------------------------------------------------------
-# Embedding diagnostics (effective dimensionality, anisotropy)
+# Embedding diagnostics
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
 def diagnose_embeddings(predictor, idx_to_rate, args, device, n_sample=1000):
-    """Compute anisotropy, PCA explained variance, and participation ratio of
-    the aggregator's doc embeddings on a random sample of training docs."""
     print("\nDiagnosing embedding effective dimensionality...")
     cls_cache = load_cls_cache(args.output_dir, "train", 0)
     doc_cls, doc_rates, _ = align_cache_with_rates(cls_cache, idx_to_rate)
@@ -319,7 +290,6 @@ def diagnose_embeddings(predictor, idx_to_rate, args, device, n_sample=1000):
 import copy
 
 def build_reference_aggregator(aggregator, device):
-    """Deep-copy the aggregator, freeze it, and set to eval mode."""
     ref = copy.deepcopy(aggregator)
     ref.eval()
     for p in ref.parameters():
@@ -428,14 +398,11 @@ def run_epoch(predictor, idx_to_rate, device, args, split,
                 unwrapped.aggregator.eval()
                 with torch.no_grad():
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        ref_out = ref_aggregator(cls_tokens, padding_mask=attention_mask)
+                        ref_out = ref_aggregator(cls_tokens, attention_mask=attention_mask)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    cur_out = unwrapped.aggregator(cls_tokens, padding_mask=attention_mask)
+                    cur_out = unwrapped.aggregator(cls_tokens, attention_mask=attention_mask)
                 unwrapped.aggregator.train()
-                m = attention_mask.to(cur_out.dtype).unsqueeze(-1)
-                ref_emb = (ref_out * m).sum(1) / m.sum(1).clamp(min=1)
-                cur_emb = (cur_out * m).sum(1) / m.sum(1).clamp(min=1)
-                reg_loss = nn.functional.mse_loss(cur_emb.float(), ref_emb.float())
+                reg_loss = nn.functional.mse_loss(cur_out.float(), ref_out.float())
 
             loss = mse_loss + args.reg_lambda * reg_loss
 
@@ -539,14 +506,13 @@ def train(args):
     os.makedirs(args.output_dir, exist_ok=True)
 
     # -----------------------------------------------------------
-    # Documents + growth rates -> per-split {doc_idx -> rate}
+    # Documents + growth rates
     # -----------------------------------------------------------
     t_section = time.time()
     print(f"\nLoading documents from {args.data}...")
     documents = torch.load(args.data, map_location="cpu", weights_only=False)
     print(f"  [TIMING] torch.load documents: {time.time() - t_section:.1f}s")
 
-    # Must reproduce the exact same split used by cls_aggregator_training_pipeline
     train_docs, val_docs = split_documents(documents, args.val_ratio)
     del documents
     print(f"  Split: {len(train_docs)} train docs, {len(val_docs)} val docs")
@@ -564,7 +530,7 @@ def train(args):
     # Predictor
     # -----------------------------------------------------------
     t_section = time.time()
-    print("\nBuilding GrowthPredictor...")
+    print("\nBuilding GrowthPredictorCLS...")
     predictor = build_predictor(
         aggregator_checkpoint=args.aggregator_checkpoint,
         hidden_size=args.hidden_size,
@@ -603,7 +569,6 @@ def train(args):
         weight_decay=args.weight_decay,
     )
 
-    # Estimate steps/epoch from the first cached file
     print("\nEstimating steps per epoch...")
     first_cache = load_cls_cache(args.output_dir, "train", 0)
     steps_per_epoch = estimate_steps_from_cache(
@@ -617,7 +582,6 @@ def train(args):
 
     # -----------------------------------------------------------
     # Frozen reference aggregator for regularization
-    # (must be built before resume so it always uses the original weights)
     # -----------------------------------------------------------
     ref_aggregator = None
     if args.regularization and args.train_aggregator:
@@ -725,24 +689,18 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Growth rate prediction training (uses pre-computed CLS cache)")
+        description="Growth rate prediction training (CLS-token aggregator)")
 
-    # Data
-    parser.add_argument("--data", required=True,
-                        help="Path to documents.pt (contains growth_rate per document)")
-    parser.add_argument("--val_ratio", type=float, default=0.1,
-                        help="Must match the val_ratio used by cls_aggregator_training_pipeline")
+    parser.add_argument("--data", required=True)
+    parser.add_argument("--val_ratio", type=float, default=0.1)
 
-    # Aggregator
-    parser.add_argument("--aggregator-checkpoint", type=str, default=None,
-                        help="Path to aggregator checkpoint (JEPA-trained)")
+    parser.add_argument("--aggregator-checkpoint", type=str, default=None)
     parser.add_argument("--hidden-size", type=int, default=768)
     parser.add_argument("--num-heads", type=int, default=16)
-    parser.add_argument("--num-layers", type=int, default=12)
+    parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--ffn-mult", type=int, default=4)
     parser.add_argument("--aggregator-dropout", type=float, default=0.3)
 
-    # Training
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--cls-budget", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -753,13 +711,11 @@ def main():
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
 
-    # Aggregator training
     parser.add_argument("--train-aggregator", action="store_true")
     parser.add_argument("--regularization", action="store_true")
     parser.add_argument("--reg-lambda", type=float, default=0.1)
 
-    # Output / resuming
-    parser.add_argument("--output-dir", default="checkpoints/growth_predictor",
+    parser.add_argument("--output-dir", default="checkpoints/growth_predictor_cls",
                         help="Directory for checkpoints and local cache mirror")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--resume-from", type=str, default=None)

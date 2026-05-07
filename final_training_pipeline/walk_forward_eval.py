@@ -45,9 +45,10 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from cls_aggregator_jepa.aggregator import CLSAggregator
-from final_training_pipeline.model import GrowthPredictor
-from final_training_pipeline.train import form_doc_batches
+from cls_aggregator_jepa.aggregator import CLSAggregator as JEPAAggregator
+from cls_aggregator_training_pipeline.aggregator import CLSAggregator as CLSTokenAggregator
+from final_training_pipeline.model import GrowthPredictor, GrowthPredictorCLS
+from final_training_pipeline.train_jepa import form_doc_batches
 from split_utils import split_documents
 
 
@@ -69,31 +70,41 @@ def extract_company_id(filename: str) -> str | None:
     return m.group(1) if m else None
 
 
-def load_predictor(checkpoint_path: str, device: torch.device):
+def load_predictor(checkpoint_path: str, device: torch.device,
+                   aggregator_type: str = "jepa"):
     """Load a full GrowthPredictor from a training checkpoint."""
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     saved_args = ckpt.get("args", {})
 
-    aggregator = CLSAggregator(
+    agg_kwargs = dict(
         hidden_size=saved_args.get("hidden_size", 768),
         num_heads=saved_args.get("num_heads", 16),
         num_layers=saved_args.get("num_layers", 12),
         ffn_mult=saved_args.get("ffn_mult", 4),
         dropout=saved_args.get("aggregator_dropout", 0.3),
     )
-    predictor = GrowthPredictor(
-        aggregator=aggregator,
-        hidden_size=saved_args.get("hidden_size", 768),
-    )
+
+    if aggregator_type == "cls":
+        aggregator = CLSTokenAggregator(**agg_kwargs)
+        predictor = GrowthPredictorCLS(
+            aggregator=aggregator,
+            hidden_size=agg_kwargs["hidden_size"],
+        )
+    else:
+        aggregator = JEPAAggregator(**agg_kwargs)
+        predictor = GrowthPredictor(
+            aggregator=aggregator,
+            hidden_size=agg_kwargs["hidden_size"],
+        )
 
     state_dict = {k.removeprefix("_orig_mod."): v
                   for k, v in ckpt["model_state_dict"].items()}
     predictor.load_state_dict(state_dict)
     predictor.eval().to(device)
-    print(f"Loaded predictor from {checkpoint_path}")
-    print(f"  hidden_size={saved_args.get('hidden_size', 768)}, "
-          f"num_layers={saved_args.get('num_layers', 12)}, "
-          f"num_heads={saved_args.get('num_heads', 16)}")
+    print(f"Loaded predictor ({aggregator_type}) from {checkpoint_path}")
+    print(f"  hidden_size={agg_kwargs['hidden_size']}, "
+          f"num_layers={agg_kwargs['num_layers']}, "
+          f"num_heads={agg_kwargs['num_heads']}")
     return predictor
 
 
@@ -267,7 +278,8 @@ def walk_forward_eval(args):
 
     # ── 4. Load predictor ─────────────────────────────────────────────────
     print(f"\nLoading predictor from {args.checkpoint}...")
-    predictor = load_predictor(args.checkpoint, device)
+    predictor = load_predictor(args.checkpoint, device,
+                               aggregator_type=args.aggregator_type)
 
     # ── 5. Load CLS caches ────────────────────────────────────────────────
     print(f"\nLoading 2018 CLS cache(s)...")
@@ -488,6 +500,8 @@ def main():
                         help="Must match the val_ratio used during training")
     parser.add_argument("--adapt-lambda", type=float, default=1e3,
                         help="Ridge penalty toward identity for domain adaptation")
+    parser.add_argument("--aggregator-type", choices=["jepa", "cls"], default="jepa",
+                        help="Which aggregator architecture the checkpoint uses")
 
     args = parser.parse_args()
     walk_forward_eval(args)
