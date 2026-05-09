@@ -1,0 +1,76 @@
+Walk-forward evaluation: CLS-token aggregator (frozen, head only)
+Date: 2025-05-07
+Checkpoint: growth_predictor_cls/checkpoint_best/full_model.pt
+Training: 300 epochs, lr=1e-4, cls-budget=1024, RTX 5090
+Aggregator: cls-token, frozen (56.6M params), head <1M params
+
+Config:
+  --data-2018 documents.pt (train fold, growth_rates_2018_to_2021)
+  --data-2021 documents_base2021.pt (val fold, growth_rates_2021_to_2025)
+  --cls-budget 1024
+  --aggregator-type cls
+
+Dataset:
+  2018 companies with valid growth rates: 8212
+  2021 companies with valid growth rates: 7727
+  Overlapping companies (both periods): 6912
+  Companies with embeddings in BOTH periods: 6672
+
+Actual 2021->2025 growth stats:
+  mean=0.0232  median=0.0283  std=0.1316  min=-1.0007  max=0.6753
+
+Actual 2018->2021 growth stats:
+  mean=0.0485  median=0.0434  std=0.1589  min=-1.2576  max=1.5010
+
+Linear domain adaptation (2021 emb -> 2018 emb):
+  6672 samples, lambda=1e+03
+  ||W - I||_F = 6.7588
+  Top-5 singular values of W: [1.0158 1.011 1.007 1.0066 1.0051]
+  Reconstruction MSE (fitting set): 0.158739
+
+=== In-distribution (2018 fold, val split, 815 rated docs) ===
+
+Actual growth stats: mean=0.0447  median=0.0390  std=0.1737
+
+Batch-avg MSE (what training reports): 0.0223  MAE: 0.1003
+  Note: training reports avg-of-batch-losses, not global MSE.
+  Batches have unequal sizes (bin-packing by cls_budget), so
+  small batches (large docs) are overweighted.
+  Reported "best val loss 0.0211" used a different cache epoch.
+
+Global MSE: 0.029180  MAE: 0.115695  R2: 0.0324
+Median baseline: MSE=0.030189  MAE=0.116273
+
+Correlation (predictions vs actual): 0.2009
+Pred stats: mean=0.0432  std=0.0503  min=-0.0710  max=0.4960
+
+=== Walk-forward results ===
+
+Method                                      MSE        MAE        R2
+Adapted head (2021 -> linear -> head)       0.017853   0.090777   -0.0314
+Raw head (2021 -> head, no adaptation)      0.020508   0.100800   -0.1848
+Median baseline (oracle)                    0.017337   0.089312   -0.0015
+Mean reversion (oracle)                     0.017310   0.089442    0.0000
+Naive persistence (2021 = 2018 growth)      0.043020   0.144563   -1.4852
+
+Correlations:
+  Adapted predictions vs actual: -0.0192
+  Raw predictions vs actual:     -0.0006
+  2018 growth vs 2021 growth:     0.0047
+
+Per-decile breakdown (adapted head):
+  Decile      N    Actual      Pred       MAE         MSE
+       1    667   -0.2267    0.0366    0.2633    0.092662
+       2    667   -0.0797    0.0372    0.1168    0.014278
+       3    667   -0.0355    0.0358    0.0713    0.005505
+       4    667   -0.0063    0.0352    0.0416    0.002109
+       5    667    0.0173    0.0344    0.0200    0.000615
+       6    667    0.0399    0.0354    0.0142    0.000314
+       7    667    0.0632    0.0355    0.0288    0.001098
+       8    667    0.0899    0.0360    0.0545    0.003322
+       9    667    0.1299    0.0359    0.0940    0.009303
+      10    667    0.2377    0.0361    0.2016    0.048130
+
+Conclusion: Model predicts near-constant ~0.035 across all deciles.
+Adapted head matches median baseline but does not discriminate
+between high and low growers. R2 slightly negative.
