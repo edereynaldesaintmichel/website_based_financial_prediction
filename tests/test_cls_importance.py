@@ -1,8 +1,8 @@
 """
 Test CLS embedding importance in the T5-style model.
 
-Chunks 2 full validation documents using the same intelligent chunking as the
-training pipeline, then for each chunk:
+Loads 2 pre-tokenized documents from documents.pt, chunks them using the same
+boundary-aware chunking as the training pipeline, then for each chunk:
 1. Correct CLS: encoder CLS from the SAME chunk
 2. Wrong CLS: encoder CLS from a RANDOM chunk of the OTHER document
 
@@ -19,23 +19,20 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from financial_bert import FinancialBertTokenizer, FinancialModernBertConfig
-from mlm_training_pipeline.chunk_markdown import chunk_file
+from chunk_utils import get_token_info, get_boundaries, chunk_spans, extract_chunk
 from t5_style_training_pipeline.train import create_masked_inputs
 
 
-CHECKPOINT = "checkpoints/t5_expanded_memory/model_only.pt"
+CHECKPOINT = "checkpoints/t5_cls/checkpoint_epoch5/full_model.pt"
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
-MAX_LENGTH = 1024
+DOCUMENTS_PATH = "mlm_data/documents.pt"
 NUM_TRIALS = 5  # masking trials per (chunk, mask_rate) pair
 MASK_RATES = [0.15, 0.25, 0.45, 0.60, 0.80]
 NUM_DOCS = 2
-CHUNK_MAX_TOKENS = 512  # chunking target (will be truncated to 1024 after tokenization)
-DOC_DIR = "training_data/processed/SEC_10k_markdown_tagged"
-VAL_BUCKET = "t5_training_data/val/bucket_530.pt"
+CHUNK_TARGET = 512
 
 
 def load_model(checkpoint_path):
-    """Load the T5 model from a checkpoint without needing the original encoder file."""
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     config = FinancialModernBertConfig.from_pretrained(PRETRAINED_ID)
     config.num_magnitude_bins = ckpt["args"].get("num_magnitude_bins", 128)
@@ -53,10 +50,14 @@ def load_model(checkpoint_path):
     return model
 
 
-def tokenize_chunk_text(text, tokenizer, max_length=MAX_LENGTH):
-    """Tokenize a chunk of text, truncating to max_length."""
-    return tokenizer(text, padding=False, truncation=True,
-                     max_length=max_length, return_tensors="pt")
+def chunk_to_batch(chunk):
+    """Convert a chunk dict from extract_chunk into batched tensors."""
+    return {
+        "input_ids": chunk["input_ids"].unsqueeze(0).long(),
+        "is_number_mask": chunk["is_number_mask"].unsqueeze(0).long(),
+        "number_values": chunk["number_values"].unsqueeze(0).float(),
+        "attention_mask": torch.ones(1, chunk["seq_length"], dtype=torch.long),
+    }
 
 
 def get_cls_embedding(model, encoded, device):
@@ -156,16 +157,16 @@ def evaluate_reconstruction(model, encoded, cls_hidden, device, config,
     return {k: v / n for k, v in totals.items()}
 
 
-def get_val_filenames(bucket_path, doc_dir, num_docs):
-    """Get filenames from validation bucket, verify they exist."""
-    data = torch.load(bucket_path, map_location="cpu", weights_only=False)
-    unique = sorted(set(data["source_files"]))
-    del data
-
-    existing = [f for f in unique if os.path.exists(os.path.join(doc_dir, f))]
-    random.seed(42)
-    random.shuffle(existing)
-    return existing[:num_docs]
+def chunk_document(doc, token_info, chunk_target):
+    """Chunk a pre-tokenized document using boundary-aware splitting."""
+    content_len = doc["seq_length"] - 2  # exclude CLS and SEP
+    boundaries = get_boundaries(doc["input_ids"], token_info["newline_ids"])
+    spans = chunk_spans(content_len, boundaries, lambda: chunk_target)
+    chunks = [
+        extract_chunk(doc, s, e, token_info["cls_id"], token_info["sep_id"])
+        for s, e in spans
+    ]
+    return chunks
 
 
 def main():
@@ -183,33 +184,40 @@ def main():
     config = model.config
     tokenizer = FinancialBertTokenizer(PRETRAINED_ID)
 
-    # Get 2 validation filenames
-    filenames = get_val_filenames(VAL_BUCKET, DOC_DIR, NUM_DOCS)
-    print(f"\nSelected {len(filenames)} validation documents:")
+    # Load pre-tokenized documents and pick 2
+    print(f"\nLoading documents from {DOCUMENTS_PATH}...")
+    documents = torch.load(DOCUMENTS_PATH, map_location="cpu", weights_only=False)
+    print(f"  {len(documents)} documents total")
+    random.seed(42)
+    selected = random.sample(documents, NUM_DOCS)
+    del documents
+
+    filenames = [d["source_file"] for d in selected]
+    print(f"\nSelected {len(filenames)} documents:")
     for f in filenames:
         print(f"  {f}")
 
-    # Chunk both documents intelligently
-    print(f"\nChunking documents (max_tokens={CHUNK_MAX_TOKENS})...")
-    doc_chunks = []  # list of 2 lists of tokenized chunks
-    doc_cls = []     # list of 2 lists of CLS embeddings
+    # Chunk both documents using boundary-aware chunking
+    token_info = get_token_info(PRETRAINED_ID)
+    print(f"\nChunking documents (target={CHUNK_TARGET} tokens)...")
+    doc_chunks = []
+    doc_cls = []
 
-    for fname in filenames:
-        path = os.path.join(DOC_DIR, fname)
-        raw_chunks = chunk_file(path, max_tokens=CHUNK_MAX_TOKENS)
+    for doc in selected:
+        fname = doc["source_file"]
+        raw_chunks = chunk_document(doc, token_info, CHUNK_TARGET)
         print(f"\n  {fname}: {len(raw_chunks)} chunks")
 
         chunks_encoded = []
         chunks_cls = []
         for ci, chunk in enumerate(raw_chunks):
-            encoded = tokenize_chunk_text(chunk["text"], tokenizer)
-            seq_len = encoded["input_ids"].shape[1]
-            n_nums = encoded["is_number_mask"].sum().int().item()
+            encoded = chunk_to_batch(chunk)
+            seq_len = chunk["seq_length"]
+            n_nums = chunk["is_number_mask"].sum().int().item()
             cls = get_cls_embedding(model, encoded, device).cpu()
             if device.type == "mps":
                 torch.mps.empty_cache()
-            print(f"    chunk {ci:2d}: seq_len={seq_len:4d}, numbers={n_nums:3d}, "
-                  f"est_tokens={chunk['estimated_tokens']}")
+            print(f"    chunk {ci:2d}: seq_len={seq_len:4d}, numbers={n_nums:3d}")
             chunks_encoded.append(encoded)
             chunks_cls.append(cls)
 
@@ -270,7 +278,7 @@ def main():
     # Summary table
     print(f"\n{'='*80}")
     print(f"  RESULTS (averaged over {total_chunks} chunks from {len(filenames)} documents)")
-    print(f"  max_length={MAX_LENGTH}, chunk_max_tokens={CHUNK_MAX_TOKENS}")
+    print(f"  chunk_target={CHUNK_TARGET}")
     print(f"{'='*80}")
     print(f"\n  {'Mask%':>6}  {'Corr Loss':>10}  {'Wrong Loss':>11}  {'Loss +%':>8}  "
           f"{'Corr Acc':>9}  {'Wrong Acc':>10}  {'Acc Drop':>9}  "

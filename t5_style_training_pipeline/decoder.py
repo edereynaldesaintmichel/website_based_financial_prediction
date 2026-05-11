@@ -20,7 +20,7 @@ import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import ModernBertModel, ModernBertForMaskedLM
+from transformers import ModernBertModel
 
 from transformers.masking_utils import (
     create_bidirectional_mask,
@@ -308,52 +308,43 @@ def build_t5_model(
     pretrained_model_id: str = "answerdotai/ModernBERT-base",
     num_magnitude_bins: int = 128,
 ) -> T5StyleModel:
-    """Build T5StyleModel with encoder from checkpoint and decoder from pretrained.
+    """Build T5StyleModel with encoder and decoder both from MLM checkpoint.
 
     Initialization strategy:
     - Encoder: loaded from MLM training checkpoint (full_model.pt)
-    - Decoder backbone: loaded from pretrained ModernBERT
-    - Decoder cross-attention: ExpandedMemoryCrossAttention (zero-init on output projection)
+    - Decoder backbone: copied from encoder (modernbert weights)
+    - Decoder lm_head: copied from encoder, output weight tied to decoder embeddings
     - Decoder number_embedder: copied from encoder
     - Decoder number_head: copied from encoder
-    - Decoder lm_head: from pretrained ModernBERT, weight tied to decoder embeddings
+    - Decoder cross-attention: zero-init on output projection (starts as no-op)
     """
-    # Config
     config = FinancialModernBertConfig.from_pretrained(pretrained_model_id)
     config.num_magnitude_bins = num_magnitude_bins
 
-    # Build full model
     model = T5StyleModel(config)
 
     # --- Load encoder from MLM checkpoint ---
     print(f"Loading encoder from {encoder_checkpoint}...")
     ckpt = torch.load(encoder_checkpoint, map_location="cpu", weights_only=False)
-    # Handle both raw state_dict and wrapped checkpoint formats
     if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
         encoder_state = ckpt["model_state_dict"]
     else:
         encoder_state = ckpt
-    # Strip _orig_mod. prefix from torch.compile'd checkpoints
     encoder_state = {
         k.removeprefix("_orig_mod."): v for k, v in encoder_state.items()
     }
     model.encoder.load_state_dict(encoder_state)
+    del ckpt
 
-    # --- Load decoder backbone from pretrained ---
-    print(f"Loading decoder backbone from {pretrained_model_id}...")
-    donor = ModernBertForMaskedLM.from_pretrained(pretrained_model_id)
-
-    model.decoder.backbone.load_state_dict(donor.model.state_dict())
-
-    # Decoder lm_head: dense + norm from donor, decoder weight tied to embeddings
-    model.decoder.lm_head.dense.load_state_dict(donor.head.dense.state_dict())
-    model.decoder.lm_head.norm.load_state_dict(donor.head.norm.state_dict())
+    # --- Initialize entire decoder from encoder ---
+    print("Initializing decoder from encoder weights...")
+    model.decoder.backbone.load_state_dict(
+        model.encoder.modernbert.state_dict()
+    )
+    model.decoder.lm_head.load_state_dict(
+        model.encoder.lm_head.state_dict()
+    )
     model.decoder.lm_head.decoder.weight = model.decoder._get_tok_embeddings().weight
-    model.decoder.lm_head.decoder.bias.data = donor.decoder.bias.data.clone()
-
-    del donor
-
-    # --- Copy number embedder + head from encoder to decoder ---
     model.decoder.number_embedder.load_state_dict(
         model.encoder.number_embedder.state_dict()
     )
