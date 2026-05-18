@@ -239,16 +239,19 @@ def build_mlp(input_dim, hidden_dims, output_dim, dropout=0.0):
 
 
 def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
-              epochs=4000, lr=1e-3, weight_decay=1e-2, patience=300):
+              epochs=4000, lr=1e-3, weight_decay=1e-2, patience=300,
+              device=None):
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     input_dim = X_train.shape[1]
     output_dim = Y_train.shape[1]
 
-    X_tr = torch.from_numpy(X_train)
-    Y_tr = torch.from_numpy(Y_train)
-    X_va = torch.from_numpy(X_val)
-    Y_va = torch.from_numpy(Y_val)
+    X_tr = torch.from_numpy(X_train).to(device)
+    Y_tr = torch.from_numpy(Y_train).to(device)
+    X_va = torch.from_numpy(X_val).to(device)
+    Y_va = torch.from_numpy(Y_val).to(device)
 
-    model = build_mlp(input_dim, hidden_dims, output_dim, dropout=dropout)
+    model = build_mlp(input_dim, hidden_dims, output_dim, dropout=dropout).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     loss_fn = nn.MSELoss()
@@ -287,7 +290,7 @@ def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
     model.load_state_dict(best_state)
     model.eval()
     with torch.no_grad():
-        pred_val = model(X_va).numpy()
+        pred_val = model(X_va).cpu().numpy()
     return pred_val, model, best_val_loss
 
 
