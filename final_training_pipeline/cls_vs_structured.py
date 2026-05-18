@@ -224,12 +224,13 @@ def eval_regression(Y_true, Y_pred, label):
 
 # ── MLP training ─────────────────────────────────────────────────────────────
 
-def build_mlp(input_dim, hidden_dims, output_dim, dropout=0.0):
+def build_mlp(input_dim, hidden_dims, output_dim, dropout=0.0, batchnorm=True):
     layers = []
     prev = input_dim
     for h in hidden_dims:
         layers.append(nn.Linear(prev, h))
-        layers.append(nn.BatchNorm1d(h))
+        if batchnorm:
+            layers.append(nn.BatchNorm1d(h))
         layers.append(nn.GELU())
         if dropout > 0:
             layers.append(nn.Dropout(dropout))
@@ -240,7 +241,7 @@ def build_mlp(input_dim, hidden_dims, output_dim, dropout=0.0):
 
 def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
               epochs=4000, lr=1e-3, weight_decay=1e-2, patience=300,
-              device=None):
+              device=None, batchnorm=True):
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     input_dim = X_train.shape[1]
@@ -251,7 +252,7 @@ def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
     X_va = torch.from_numpy(X_val).to(device)
     Y_va = torch.from_numpy(Y_val).to(device)
 
-    model = build_mlp(input_dim, hidden_dims, output_dim, dropout=dropout).to(device)
+    model = build_mlp(input_dim, hidden_dims, output_dim, dropout=dropout, batchnorm=batchnorm).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     loss_fn = nn.MSELoss()
@@ -405,26 +406,25 @@ def main():
     eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
 
     # --- 3. Architecture sweep ---
-    # Round 2: variations around best=[512→256] (R²=0.571)
-    # Lessons: width >> depth, 2 layers optimal, higher capacity helps
+    # Round 3: fine-tune around best=[1024→512] (R²=0.591)
+    # Lessons: width >> depth, 2 layers optimal, drop=0.1 wd=1e-2 near-optimal
     configs = [
-        # Scale up width
-        {"hidden_dims": [768, 384],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 512],            "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 256],            "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        # Even wider single layer
-        {"hidden_dims": [768],                  "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
-        {"hidden_dims": [1024],                 "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
-        # Wide 2-layer, keep width constant
-        {"hidden_dims": [512, 512],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [768, 768],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        # Regularization sweep around [512→256]
-        {"hidden_dims": [512, 256],             "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [512, 256],             "dropout": 0.2,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [512, 256],             "dropout": 0.1,  "lr": 5e-4, "wd": 5e-3},
-        {"hidden_dims": [512, 256],             "dropout": 0.1,  "lr": 5e-4, "wd": 5e-2},
-        # 3 wide layers (only marginal extra depth)
-        {"hidden_dims": [768, 512, 256],        "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        # Dropout sweep on [1024→512]
+        {"hidden_dims": [1024, 512], "dropout": 0.0,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 512], "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 512], "dropout": 0.15, "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 512], "dropout": 0.2,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 512], "dropout": 0.3,  "lr": 5e-4, "wd": 1e-2},
+        # LR sweep on [1024→512]
+        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
+        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 3e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 1e-4, "wd": 1e-2},
+        # Scale up further
+        {"hidden_dims": [2048, 1024], "dropout": 0.1, "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 1024], "dropout": 0.1, "lr": 5e-4, "wd": 1e-2},
+        # No BatchNorm
+        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2, "bn": False},
+        {"hidden_dims": [1024, 512], "dropout": 0.0,  "lr": 5e-4, "wd": 1e-2, "bn": False},
     ]
 
     print(f"\n{'='*60}")
@@ -434,7 +434,9 @@ def main():
     results = []
     for i, cfg in enumerate(configs):
         dims_str = "→".join(str(d) for d in cfg["hidden_dims"])
-        name = f"MLP [{dims_str}] drop={cfg['dropout']} lr={cfg['lr']}"
+        bn = cfg.get("bn", True)
+        bn_str = "" if bn else " noBN"
+        name = f"MLP [{dims_str}] drop={cfg['dropout']} lr={cfg['lr']}{bn_str}"
         print(f"\n--- Config {i+1}/{len(configs)}: {name} ---")
 
         pred, model, best_val = train_mlp(
@@ -443,6 +445,7 @@ def main():
             dropout=cfg["dropout"],
             lr=cfg["lr"],
             weight_decay=cfg["wd"],
+            batchnorm=bn,
         )
         r2, comp_r2, comp_corr = eval_regression(val_pca, pred, name)
         n_params = sum(p.numel() for p in model.parameters())
