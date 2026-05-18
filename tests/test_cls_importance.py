@@ -28,7 +28,7 @@ PRETRAINED_ID = "answerdotai/ModernBERT-base"
 DOCUMENTS_PATH = "mlm_data/documents.pt"
 NUM_TRIALS = 5  # masking trials per (chunk, mask_rate) pair
 MASK_RATES = [0.15, 0.25, 0.45, 0.60, 0.80]
-NUM_DOCS = 2
+DOC_INDICES = [8059, 7925]
 CHUNK_TARGET = 512
 
 
@@ -184,12 +184,10 @@ def main():
     config = model.config
     tokenizer = FinancialBertTokenizer(PRETRAINED_ID)
 
-    # Load pre-tokenized documents and pick 2
     print(f"\nLoading documents from {DOCUMENTS_PATH}...")
     documents = torch.load(DOCUMENTS_PATH, map_location="cpu", weights_only=False)
     print(f"  {len(documents)} documents total")
-    random.seed(42)
-    selected = random.sample(documents, NUM_DOCS)
+    selected = [documents[i] for i in DOC_INDICES]
     del documents
 
     filenames = [d["source_file"] for d in selected]
