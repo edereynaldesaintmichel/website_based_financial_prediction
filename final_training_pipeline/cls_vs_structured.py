@@ -405,59 +405,29 @@ def main():
     pred_baseline = ridge_baseline.predict(val_cls_norm)
     eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
 
-    # --- 3. Architecture sweep ---
-    # Round 3: fine-tune around best=[1024→512] (R²=0.591)
-    # Lessons: width >> depth, 2 layers optimal, drop=0.1 wd=1e-2 near-optimal
-    configs = [
-        # Dropout sweep on [1024→512]
-        {"hidden_dims": [1024, 512], "dropout": 0.0,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 512], "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 512], "dropout": 0.15, "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 512], "dropout": 0.2,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 512], "dropout": 0.3,  "lr": 5e-4, "wd": 1e-2},
-        # LR sweep on [1024→512]
-        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
-        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 3e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 1e-4, "wd": 1e-2},
-        # Scale up further
-        {"hidden_dims": [2048, 1024], "dropout": 0.1, "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [1024, 1024], "dropout": 0.1, "lr": 5e-4, "wd": 1e-2},
-        # No BatchNorm
-        {"hidden_dims": [1024, 512], "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2, "bn": False},
-        {"hidden_dims": [1024, 512], "dropout": 0.0,  "lr": 5e-4, "wd": 1e-2, "bn": False},
-    ]
-
+    # --- 3. Best config: full 10k epochs, no early stopping ---
     print(f"\n{'='*60}")
-    print(f"Architecture sweep ({len(configs)} configs)")
+    print("Best config: [1024→512] drop=0.1 lr=5e-4 — 10k epochs, no early stop")
     print(f"{'='*60}")
 
-    results = []
-    for i, cfg in enumerate(configs):
-        dims_str = "→".join(str(d) for d in cfg["hidden_dims"])
-        bn = cfg.get("bn", True)
-        bn_str = "" if bn else " noBN"
-        name = f"MLP [{dims_str}] drop={cfg['dropout']} lr={cfg['lr']}{bn_str}"
-        print(f"\n--- Config {i+1}/{len(configs)}: {name} ---")
-
-        pred, model, best_val = train_mlp(
-            train_cls_norm, train_pca, val_cls_norm, val_pca,
-            hidden_dims=cfg["hidden_dims"],
-            dropout=cfg["dropout"],
-            lr=cfg["lr"],
-            weight_decay=cfg["wd"],
-            batchnorm=bn,
-        )
-        r2, comp_r2, comp_corr = eval_regression(val_pca, pred, name)
-        n_params = sum(p.numel() for p in model.parameters())
-        results.append((name, r2, np.mean(comp_corr), n_params, best_val))
+    pred, model, best_val = train_mlp(
+        train_cls_norm, train_pca, val_cls_norm, val_pca,
+        hidden_dims=[1024, 512],
+        dropout=0.1,
+        lr=5e-4,
+        weight_decay=1e-2,
+        epochs=10000,
+        patience=10000,
+    )
+    n_params = sum(p.numel() for p in model.parameters())
+    r2, comp_r2, comp_corr = eval_regression(val_pca, pred, "MLP [1024→512] drop=0.1 lr=5e-4 (10k epochs)")
 
     print(f"\n\n{'='*60}")
     print("SUMMARY")
     print(f"{'='*60}")
-    print(f"{'Config':<50s} {'R²':>8s} {'Corr':>8s} {'Params':>8s} {'ValLoss':>8s}")
-    print("-" * 84)
-    for name, r2, corr, n_params, vl in results:
-        print(f"{name:<50s} {r2:>8.4f} {corr:>8.4f} {n_params:>8d} {vl:>8.4f}")
+    print(f"{'Config':<55s} {'R²':>8s} {'Corr':>8s} {'Params':>8s} {'ValLoss':>8s}")
+    print("-" * 89)
+    print(f"{'MLP [1024→512] drop=0.1 lr=5e-4 (10k ep)':<55s} {r2:>8.4f} {np.mean(comp_corr):>8.4f} {n_params:>8d} {best_val:>8.4f}")
 
 
 if __name__ == "__main__":
