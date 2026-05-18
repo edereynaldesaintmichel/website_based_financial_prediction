@@ -35,19 +35,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from split_utils import split_documents
 from final_training_pipeline.web_stats_model import build_web_stats_predictor
 from final_training_pipeline.train_web_stats import (
-    find_marker, extract_web_stats_chunk,
-    form_encoding_batches, encode_dataset, WEB_STATS_MARKER,
+    find_marker, extract_web_stats_chunk, WEB_STATS_MARKER,
 )
-from chunk_utils import get_token_info
+from chunk_utils import pad_and_collate, get_token_info
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
-
-CH_JSON_DIRS = [
-    REPO_ROOT / "training_data" / "raw" / "companies_house_json",
-    REPO_ROOT / "output" / "json_50plus_employees",
-]
-SEC_META = REPO_ROOT / "SEC_pipeline" / "output" / "company_meta.json"
 
 NUMERIC_FEATURES = [
     "table_element_count", "meta_tag_count", "stylesheet_count",
@@ -72,50 +64,9 @@ NUMERIC_FEATURES = [
 
 # ── Domain mappings ──────────────────────────────────────────────────────────
 
-def normalize_domain_uk(raw):
-    if not raw or not isinstance(raw, str):
-        return None
-    if not raw.startswith("http"):
-        raw = "http://" + raw
-    from urllib.parse import urlparse
-    netloc = urlparse(raw).netloc.lower().removeprefix("www.")
-    return netloc if netloc else None
-
-
-def build_id_to_domain() -> dict[str, str]:
-    """company_id → normalized domain (same logic as append_website_stats)."""
-    mapping = {}
-
-    for ch_dir in CH_JSON_DIRS:
-        if not ch_dir.is_dir():
-            continue
-        for fname in ch_dir.iterdir():
-            if fname.suffix != ".json":
-                continue
-            m = re.search(r"_(\d{6,8})_", fname.name)
-            if not m:
-                continue
-            company_number = m.group(1)
-            try:
-                data = json.loads(fname.read_text())
-                websites = data.get("identifier", {}).get("websites", [])
-                if websites:
-                    domain = normalize_domain_uk(websites[0])
-                    if domain:
-                        mapping[company_number] = domain
-            except Exception:
-                continue
-
-    if SEC_META.exists():
-        meta = json.loads(SEC_META.read_text())
-        for cik, info in meta.items():
-            url = info.get("website", "")
-            if url:
-                domain = normalize_domain_uk(url)
-                if domain:
-                    mapping[cik] = domain
-
-    return mapping
+def load_id_to_domain(path: str) -> dict[str, str]:
+    """Load pre-computed company_id → domain mapping from JSON."""
+    return json.loads(Path(path).read_text())
 
 
 def extract_company_id(filename: str) -> str | None:
@@ -191,15 +142,51 @@ def build_matched_dataset(documents, id_to_domain, stats_dir, cls_id, sep_id):
     return chunks, np.array(structured, dtype=np.float32)
 
 
-# ── Encode chunks ────────────────────────────────────────────────────────────
+# ── Batching & encoding (order-preserving) ──────────────────────────────────
+
+def _form_batches(chunks, token_budget, pad_id):
+    """Pack chunks into batches sorted by length, tracking original indices."""
+    sorted_indices = sorted(range(len(chunks)), key=lambda i: chunks[i]["seq_length"])
+    batch_groups = []
+    current, current_max = [], 0
+    for idx in sorted_indices:
+        l = chunks[idx]["seq_length"]
+        new_max = max(current_max, l)
+        if current and new_max * (len(current) + 1) > token_budget:
+            batch_groups.append(current)
+            current, current_max = [idx], l
+        else:
+            current.append(idx)
+            current_max = new_max
+    if current:
+        batch_groups.append(current)
+
+    batches = []
+    for bi in batch_groups:
+        batch_chunks = [chunks[i] for i in bi]
+        input_ids, is_number_mask, number_values, attention_mask = pad_and_collate(batch_chunks, pad_id)
+        batches.append((input_ids, is_number_mask, number_values, attention_mask, bi))
+    return batches
+
 
 @torch.no_grad()
 def encode_chunks(predictor, chunks, token_budget, device):
-    """Encode chunks into CLS embeddings, preserving order."""
-    dummy_rates = [0.0] * len(chunks)
-    items = list(zip(chunks, dummy_rates))
-    embs, _ = encode_dataset(predictor, items, token_budget, device)
-    return embs.numpy()
+    """Encode chunks into CLS embeddings, preserving original order."""
+    pad_id = get_token_info(PRETRAINED_ID)["pad_id"]
+    batches = _form_batches(chunks, token_budget, pad_id)
+
+    out = torch.zeros(len(chunks), 768)
+    for input_ids, is_number_mask, number_values, attention_mask, indices in tqdm(
+            batches, desc="  Encoding", unit="batch"):
+        input_ids = input_ids.to(device)
+        is_number_mask = is_number_mask.to(device)
+        number_values = number_values.to(device)
+        attention_mask = attention_mask.to(device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            cls_emb = predictor.encode(input_ids, is_number_mask, number_values, attention_mask)
+        for batch_i, orig_i in enumerate(indices):
+            out[orig_i] = cls_emb[batch_i].cpu()
+    return out.numpy()
 
 
 # ── Evaluation ───────────────────────────────────────────────────────────────
@@ -237,20 +224,22 @@ def eval_regression(Y_true, Y_pred, label):
 
 # ── MLP training ─────────────────────────────────────────────────────────────
 
-class LinearMLP(nn.Module):
-    def __init__(self, input_dim, hidden_dim, output_dim):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, output_dim),
-        )
+def build_mlp(input_dim, hidden_dims, output_dim, dropout=0.0):
+    layers = []
+    prev = input_dim
+    for h in hidden_dims:
+        layers.append(nn.Linear(prev, h))
+        layers.append(nn.BatchNorm1d(h))
+        layers.append(nn.GELU())
+        if dropout > 0:
+            layers.append(nn.Dropout(dropout))
+        prev = h
+    layers.append(nn.Linear(prev, output_dim))
+    return nn.Sequential(*layers)
 
-    def forward(self, x):
-        return self.net(x)
 
-
-def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dim=256, epochs=200, lr=1e-3):
+def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
+              epochs=2000, lr=1e-3, weight_decay=1e-2, patience=200):
     input_dim = X_train.shape[1]
     output_dim = Y_train.shape[1]
 
@@ -259,12 +248,14 @@ def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dim=256, epochs=200, lr=1e-
     X_va = torch.from_numpy(X_val)
     Y_va = torch.from_numpy(Y_val)
 
-    model = LinearMLP(input_dim, hidden_dim, output_dim)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    model = build_mlp(input_dim, hidden_dims, output_dim, dropout=dropout)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     loss_fn = nn.MSELoss()
 
     best_val_loss = float("inf")
     best_state = None
+    best_epoch = 0
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -273,6 +264,7 @@ def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dim=256, epochs=200, lr=1e-
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+        scheduler.step()
 
         model.eval()
         with torch.no_grad():
@@ -281,15 +273,22 @@ def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dim=256, epochs=200, lr=1e-
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            best_epoch = epoch
 
-        if epoch % 50 == 0 or epoch == 1:
-            print(f"    Epoch {epoch:>4d}  train={loss.item():.6f}  val={val_loss:.6f}")
+        if epoch - best_epoch > patience:
+            print(f"    Early stop at epoch {epoch} (best={best_epoch})")
+            break
 
+        if epoch % 200 == 0 or epoch == 1:
+            print(f"    Epoch {epoch:>4d}  train={loss.item():.6f}  val={val_loss:.6f}  "
+                  f"lr={scheduler.get_last_lr()[0]:.2e}")
+
+    print(f"    Best val loss: {best_val_loss:.6f} (epoch {best_epoch})")
     model.load_state_dict(best_state)
     model.eval()
     with torch.no_grad():
         pred_val = model(X_va).numpy()
-    return pred_val, model
+    return pred_val, model, best_val_loss
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -302,7 +301,9 @@ def main():
                         help="Path to T5-style checkpoint (full_model.pt)")
     parser.add_argument("--stats-dir", required=True,
                         help="Directory of <domain>.json stats files")
-    parser.add_argument("--token-budget", type=int, default=8192)
+    parser.add_argument("--id-to-domain", required=True,
+                        help="Pre-computed company_id→domain JSON mapping")
+    parser.add_argument("--token-budget", type=int, default=32768)
     parser.add_argument("--pca-variance", type=float, default=0.90,
                         help="Cumulative variance explained for PCA (default: 0.90)")
     parser.add_argument("--val-ratio", type=float, default=0.1)
@@ -312,8 +313,8 @@ def main():
     print(f"Device: {device}")
 
     # --- ID-to-domain mapping ---
-    print("\nBuilding company_id → domain mapping...")
-    id_to_domain = build_id_to_domain()
+    print(f"\nLoading company_id → domain mapping from {args.id_to_domain}...")
+    id_to_domain = load_id_to_domain(args.id_to_domain)
     print(f"  {len(id_to_domain)} mappings")
 
     # --- Load documents ---
@@ -384,22 +385,14 @@ def main():
     train_cls_norm = (train_cls - cls_mean) / cls_std
     val_cls_norm = (val_cls - cls_mean) / cls_std
 
-    # --- 1. Linear regression (Ridge) ---
-    print("\nFitting Ridge regression (CLS → PCA structured)...")
+    # --- 1. Ridge baseline ---
+    print("\nFitting Ridge regression...")
     ridge = Ridge(alpha=1.0)
     ridge.fit(train_cls_norm, train_pca)
     pred_linear = ridge.predict(val_cls_norm)
-    eval_regression(val_pca, pred_linear, "Ridge Regression (CLS → PCA structured)")
+    eval_regression(val_pca, pred_linear, "Ridge (CLS → PCA)")
 
-    # --- 2. 1-layer MLP ---
-    print("\nTraining 1-layer MLP (CLS → PCA structured)...")
-    pred_mlp, mlp_model = train_mlp(
-        train_cls_norm, train_pca, val_cls_norm, val_pca,
-        hidden_dim=256, epochs=300, lr=1e-3,
-    )
-    eval_regression(val_pca, pred_mlp, "1-layer MLP (CLS → PCA structured)")
-
-    # --- Baseline: random CLS → how much R² by chance? ---
+    # --- 2. Shuffled baseline ---
     print("\nBaseline: shuffled CLS embeddings...")
     rng = np.random.default_rng(42)
     shuffled_cls = train_cls_norm[rng.permutation(len(train_cls_norm))]
@@ -407,6 +400,55 @@ def main():
     ridge_baseline.fit(shuffled_cls, train_pca)
     pred_baseline = ridge_baseline.predict(val_cls_norm)
     eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
+
+    # --- 3. Architecture sweep ---
+    configs = [
+        # Wide shallow
+        {"hidden_dims": [256],                  "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
+        {"hidden_dims": [512],                  "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
+        {"hidden_dims": [256, 128],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [512, 256],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        # Medium depth
+        {"hidden_dims": [256, 128, 64],         "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [512, 256, 128],        "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [128, 64, 32],          "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
+        # Deeper, narrower
+        {"hidden_dims": [128, 128, 64, 32],     "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [256, 128, 64, 32],     "dropout": 0.05, "lr": 3e-4, "wd": 1e-2},
+        {"hidden_dims": [64, 32, 32],           "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        # Bottleneck
+        {"hidden_dims": [512, 64, 512],         "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [256, 32, 256],         "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
+    ]
+
+    print(f"\n{'='*60}")
+    print(f"Architecture sweep ({len(configs)} configs)")
+    print(f"{'='*60}")
+
+    results = []
+    for i, cfg in enumerate(configs):
+        dims_str = "→".join(str(d) for d in cfg["hidden_dims"])
+        name = f"MLP [{dims_str}] drop={cfg['dropout']} lr={cfg['lr']}"
+        print(f"\n--- Config {i+1}/{len(configs)}: {name} ---")
+
+        pred, model, best_val = train_mlp(
+            train_cls_norm, train_pca, val_cls_norm, val_pca,
+            hidden_dims=cfg["hidden_dims"],
+            dropout=cfg["dropout"],
+            lr=cfg["lr"],
+            weight_decay=cfg["wd"],
+        )
+        r2, comp_r2, comp_corr = eval_regression(val_pca, pred, name)
+        n_params = sum(p.numel() for p in model.parameters())
+        results.append((name, r2, np.mean(comp_corr), n_params, best_val))
+
+    print(f"\n\n{'='*60}")
+    print("SUMMARY")
+    print(f"{'='*60}")
+    print(f"{'Config':<50s} {'R²':>8s} {'Corr':>8s} {'Params':>8s} {'ValLoss':>8s}")
+    print("-" * 84)
+    for name, r2, corr, n_params, vl in results:
+        print(f"{name:<50s} {r2:>8.4f} {corr:>8.4f} {n_params:>8d} {vl:>8.4f}")
 
 
 if __name__ == "__main__":
