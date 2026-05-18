@@ -405,14 +405,14 @@ def main():
     pred_baseline = ridge_baseline.predict(val_cls_norm)
     eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
 
-    # --- 3. Best config: full 10k epochs, no early stopping ---
+    # --- 3. Smaller MLP: 10k epochs, no early stopping ---
     print(f"\n{'='*60}")
-    print("Best config: [1024→512] drop=0.1 lr=5e-4 — 10k epochs, no early stop")
+    print("[512→256] drop=0.1 lr=5e-4 — 10k epochs, no early stop")
     print(f"{'='*60}")
 
     pred, model, best_val = train_mlp(
         train_cls_norm, train_pca, val_cls_norm, val_pca,
-        hidden_dims=[1024, 512],
+        hidden_dims=[512, 256],
         dropout=0.1,
         lr=5e-4,
         weight_decay=1e-2,
@@ -420,14 +420,14 @@ def main():
         patience=10000,
     )
     n_params = sum(p.numel() for p in model.parameters())
-    r2, comp_r2, comp_corr = eval_regression(val_pca, pred, "MLP [1024→512] drop=0.1 lr=5e-4 (10k epochs)")
+    r2, comp_r2, comp_corr = eval_regression(val_pca, pred, "MLP [512→256] drop=0.1 lr=5e-4 (10k epochs)")
 
     print(f"\n\n{'='*60}")
     print("SUMMARY")
     print(f"{'='*60}")
     print(f"{'Config':<55s} {'R²':>8s} {'Corr':>8s} {'Params':>8s} {'ValLoss':>8s}")
     print("-" * 89)
-    print(f"{'MLP [1024→512] drop=0.1 lr=5e-4 (10k ep)':<55s} {r2:>8.4f} {np.mean(comp_corr):>8.4f} {n_params:>8d} {best_val:>8.4f}")
+    print(f"{'MLP [512→256] drop=0.1 lr=5e-4 (10k ep)':<55s} {r2:>8.4f} {np.mean(comp_corr):>8.4f} {n_params:>8d} {best_val:>8.4f}")
 
 
 if __name__ == "__main__":
