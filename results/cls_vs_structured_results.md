@@ -77,15 +77,16 @@ The vanilla baseline uses the same ModernBERT-base weights without fine-tuning o
 
 ### Per-Component Analysis
 
-| Metric | Vanilla | FinancialBERT | Gap |
-|--------|---------|---------------|-----|
-| Overall R² | 0.4693 | 0.5976 | +0.128 |
-| Mean per-comp R² | 0.2639 | 0.4095 | +0.146 |
-| Median per-comp R² | 0.2092 | 0.3678 | +0.159 |
-| Min per-comp R² | 0.0543 | 0.0270 | -0.027 |
-| Max per-comp R² | 0.8949 | 0.9447 | +0.050 |
-| Mean per-comp corr | 0.5004 | 0.6270 | +0.127 |
-| Median per-comp corr | 0.4651 | 0.6182 | +0.153 |
+| Metric | Vanilla | FinancialBERT | Gap | % Change |
+|--------|---------|---------------|-----|----------|
+| Val Loss | 0.7099 | 0.5383 | -0.172 | -24.2% |
+| Overall R² | 0.4693 | 0.5976 | +0.128 | +27.3% |
+| Mean per-comp R² | 0.2639 | 0.4095 | +0.146 | +55.2% |
+| Median per-comp R² | 0.2092 | 0.3678 | +0.159 | +75.8% |
+| Min per-comp R² | 0.0543 | 0.0270 | -0.027 | -50.3% |
+| Max per-comp R² | 0.8949 | 0.9447 | +0.050 | +5.6% |
+| Mean per-comp corr | 0.5004 | 0.6270 | +0.127 | +25.3% |
+| Median per-comp corr | 0.4651 | 0.6182 | +0.153 | +32.9% |
 
 Both models capture the dominant PCA components well (max R² ~ 0.89-0.94). The fine-tuning advantage is strongest in the **middle of the distribution** (median R²: 0.21 -> 0.37) — subtler structural patterns that vanilla ModernBERT can barely see but the number embedder and domain training help capture.
 
