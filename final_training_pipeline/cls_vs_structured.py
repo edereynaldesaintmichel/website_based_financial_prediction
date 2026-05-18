@@ -239,7 +239,7 @@ def build_mlp(input_dim, hidden_dims, output_dim, dropout=0.0):
 
 
 def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
-              epochs=2000, lr=1e-3, weight_decay=1e-2, patience=200):
+              epochs=4000, lr=1e-3, weight_decay=1e-2, patience=300):
     input_dim = X_train.shape[1]
     output_dim = Y_train.shape[1]
 
@@ -402,23 +402,26 @@ def main():
     eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
 
     # --- 3. Architecture sweep ---
+    # Round 2: variations around best=[512→256] (R²=0.571)
+    # Lessons: width >> depth, 2 layers optimal, higher capacity helps
     configs = [
-        # Wide shallow
-        {"hidden_dims": [256],                  "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
-        {"hidden_dims": [512],                  "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
-        {"hidden_dims": [256, 128],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [512, 256],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        # Medium depth
-        {"hidden_dims": [256, 128, 64],         "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [512, 256, 128],        "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [128, 64, 32],          "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
-        # Deeper, narrower
-        {"hidden_dims": [128, 128, 64, 32],     "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [256, 128, 64, 32],     "dropout": 0.05, "lr": 3e-4, "wd": 1e-2},
-        {"hidden_dims": [64, 32, 32],           "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        # Bottleneck
-        {"hidden_dims": [512, 64, 512],         "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
-        {"hidden_dims": [256, 32, 256],         "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
+        # Scale up width
+        {"hidden_dims": [768, 384],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 512],            "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [1024, 256],            "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        # Even wider single layer
+        {"hidden_dims": [768],                  "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
+        {"hidden_dims": [1024],                 "dropout": 0.1,  "lr": 1e-3, "wd": 1e-2},
+        # Wide 2-layer, keep width constant
+        {"hidden_dims": [512, 512],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [768, 768],             "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
+        # Regularization sweep around [512→256]
+        {"hidden_dims": [512, 256],             "dropout": 0.05, "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [512, 256],             "dropout": 0.2,  "lr": 5e-4, "wd": 1e-2},
+        {"hidden_dims": [512, 256],             "dropout": 0.1,  "lr": 5e-4, "wd": 5e-3},
+        {"hidden_dims": [512, 256],             "dropout": 0.1,  "lr": 5e-4, "wd": 5e-2},
+        # 3 wide layers (only marginal extra depth)
+        {"hidden_dims": [768, 512, 256],        "dropout": 0.1,  "lr": 5e-4, "wd": 1e-2},
     ]
 
     print(f"\n{'='*60}")
