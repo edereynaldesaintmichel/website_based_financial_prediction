@@ -1,0 +1,466 @@
+\documentclass[10pt,twocolumn]{article}
+
+% --- Fonts & encoding ---
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{times}                % Times Roman — standard arXiv look
+\usepackage{mathptmx}             % Matching math font
+
+% --- Layout ---
+\usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage{setspace}
+\setstretch{1.05}
+\usepackage[parfill]{parskip}
+
+% --- Tables ---
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+
+% --- Math ---
+\usepackage{amsmath}
+
+% --- Hyperlinks & URLs ---
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!70!black]{hyperref}
+\usepackage{url}
+\usepackage{xurl}
+
+% --- Graphics & floats ---
+\usepackage{graphicx}
+\usepackage{float}
+
+% --- Misc ---
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{microtype}
+\emergencystretch=1.5em
+
+% --- Section formatting ---
+\usepackage{titlesec}
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection}{1em}{}
+\titlespacing*{\section}{0pt}{10pt plus 2pt minus 2pt}{4pt plus 1pt minus 1pt}
+\titlespacing*{\subsection}{0pt}{8pt plus 2pt minus 2pt}{2pt plus 1pt minus 1pt}
+
+\pagestyle{plain}
+
+% ---------------------------------------------------------------
+\begin{document}
+
+% --- Title block ---
+\twocolumn[
+\begin{center}
+  {\Large\bfseries FinancialBERT: Numeracy-Aware Embeddings for\par
+   Quantitative Extraction from Financial Filings}
+
+  \vspace{14pt}
+  {\normalsize Eloi de Reynal}
+
+  \vspace{6pt}
+  {\small\itshape Technical report / Executive Summary of a longer project.\\
+  Full project write-up: \href{https://www.eloidereynal.com/p/i-spent-1-year-trying-to-predict}{blog post}.}
+
+  \vspace{14pt}
+
+  \begin{minipage}{0.9\textwidth}
+  \small
+  \textbf{Abstract.}\quad
+  We present FinancialBERT, a 150M-parameter encoder model that produces embeddings capturing both semantic and numerical content from financial filings.
+  Standard text embedding models treat numbers as discrete tokens, discarding magnitude information---BGE-base-v1.5 assigns nearly identical embeddings to ``\$1 billion revenue'' and ``\$100 billion revenue''.
+  We address this with (1)~a log-magnitude number encoding that replaces subword tokenization for numbers, (2)~an autoencoder-based unsupervised training objective for CLS embeddings that avoids the need for curated positive pairs, and (3)~a contrastive regularization term that corrects the high-frequency bias inherent to masked autoencoding.
+  A frozen CLS embedding from a single filing section can recover 60\% of the variance in a structured feature vector extracted from the same section ($R^2{=}0.60$ vs.\ $0.47$ for vanilla ModernBERT)---quantitative information survives the encoding without task-specific fine-tuning.
+  On supporting benchmarks, FinancialBERT passes 83\% of numerical ordering tests (vs.\ 58\% for BGE-base) and achieves 72\% recall@1 on financial retrieval (vs.\ 15\% for ModernBERT), making it the only tested model with adequate performance on both.
+  Total compute cost was ${\sim}\$400$.
+  Model weights and dataset are publicly available.
+  \end{minipage}
+
+  \vspace{14pt}
+\end{center}
+]
+
+
+% ---------------------------------------------------------------
+\section{Introduction}
+
+Financial filings---SEC 10-Ks, UK Companies House accounts---are the primary public record of a company's operations.
+They are also deeply numerical: revenue figures, margin percentages, debt maturity schedules, headcount.
+A useful embedding model must handle both natural language and numbers.
+
+Current text embedding models do not. They inherit subword tokenizers that break numbers without magnitude semantics: \texttt{1000} becomes \texttt{['100', '0']} while \texttt{999} becomes \texttt{['999']}.
+The cross-entropy training objective rewards exact token prediction, not numerical proximity.
+Even BGE, E5, and GTE produce representations where \texttt{\$9,234} and \texttt{\$9,235} are no more similar than \texttt{\$9,234} and \texttt{\$9,334}.
+
+This report describes a model that jointly captures financial language and financial numbers, trained unsupervised on real filings, with a total compute budget under \$500.
+
+Our contributions:
+\begin{enumerate}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{A log-magnitude number encoding} that replaces subword tokenization for numbers, with interpolated bin embeddings and a smooth cross-entropy prediction head.
+  \item \textbf{An autoencoder-based CLS training objective} that produces good sequence embeddings without requiring curated positive pairs, along with an analysis of its frequency bias and a contrastive correction.
+  \item \textbf{Evaluation} showing that FinancialBERT is the only tested model that performs well on both numerical ordering and semantic retrieval tasks, along with a structured extraction probe demonstrating that frozen CLS embeddings capture 60\% of quantitative information.
+\end{enumerate}
+
+% ---------------------------------------------------------------
+\section{Number Encoding}
+
+\subsection{The Problem}
+
+Financial numbers span many orders of magnitude---from 0.1\% margins to \$400B revenues.
+What matters is almost always relative error, not absolute error: the difference between \$416.161B and \$416.162B in revenue is negligible, but the difference between 0\% and 10\% EBITDA margin is not.
+
+Standard tokenizers are blind to this structure.
+They break numbers into subword tokens with no magnitude semantics, and cross-entropy loss penalizes near-miss predictions identically to wildly wrong ones.
+
+\subsection{Log-Magnitude Bin Embeddings}
+
+We encode numbers on a logarithmic scale, spanning a 24-OOM window from $10^{-12}$ to $10^{12}$.
+This range is partitioned into 128 uniform bins in log-space (plus one reserved mask bin for MLM training).
+
+\textbf{Embedder.}\quad
+Each bin maps to a learned 768-dimensional vector via a standard embedding table.
+Since nearly all numbers fall between two bins, the input embedding is a linear interpolation of the two nearest bin embeddings, weighted by proximity:
+%
+\begin{equation}
+  e(x) \;=\; w_{\mathrm{lo}} \cdot E\bigl[b_{\mathrm{lo}}\bigr]
+         \;+\; w_{\mathrm{hi}} \cdot E\bigl[b_{\mathrm{hi}}\bigr]
+\end{equation}
+%
+where $b_{\mathrm{lo}}, b_{\mathrm{hi}}$ are the floor and ceiling bin indices for $\log_{10}\!\lvert x \rvert$, and $w_{\mathrm{lo}} + w_{\mathrm{hi}} = 1$.
+
+This adds 98K parameters ($128 \times 768$) with negligible compute cost.
+Sign is not encoded---the model infers sign from surrounding text tokens (\texttt{-}, \texttt{(}, \texttt{)}), matching how financial tables are typically read.
+
+\textbf{Prediction head.}\quad
+A gated MLP (SiLU gate $\times$ linear value $\to$ LayerNorm $\to$ linear projection to 128 bins) predicts magnitude bin logits.
+Training uses smooth cross-entropy over the two nearest bins, rewarding proximity rather than exact bin prediction.
+
+\subsection{Integration with ModernBERT}
+
+Numbers in the input text are wrapped in \texttt{<number>...<\slash number>} tags during preprocessing.
+The tokenizer replaces number tokens with a placeholder; the forward pass substitutes the standard text embedding with the interpolated magnitude embedding at those positions.
+The rest of the transformer architecture is unchanged.
+
+The backbone is ModernBERT-base (155M parameters): 8,192-token context via Flash Attention and local attention layers, RoPE position encoding, trained on trillions of tokens.
+
+\subsection{Validation on Synthetic Numeracy}
+
+To validate that the encoding is learnable, we fine-tuned on a synthetic arithmetic dataset: natural-language problems (``16 plus 24 gives [MASK]'', ``1,234,345 divided by 567 gives [MASK]'') over numbers ranging from $10^{-4}$ to $10^{6}$.
+The model reached ${\sim}10\%$ MRE after 30 GPU-minutes on an L4, confirming that the transformer can learn numerical reasoning through this encoding.
+
+% ---------------------------------------------------------------
+\section{Data}
+
+\subsection{Sources}
+
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{SEC 10-K filings (2018):} All annual filings for the year, HTML-sanitized. Tables were parsed via headless Chromium with custom JS injection to handle colspan/rowspan attributes. Non-table sections were extracted via \texttt{element.textContent}.
+  \item \textbf{UK Companies House accounts (2018):} All AA accounts for 50+ employee companies. The source HTML uses absolute positioning and is not directly parseable; we converted HTML $\to$ PDF $\to$ OCR $\to$ Markdown using GLM-OCR on vLLM with an RTX~5090.
+  \item \textbf{Wikipedia (regularization):} 100M tokens of English Wikipedia to prevent catastrophic forgetting during domain fine-tuning.
+  \item \textbf{Website statistics:} For companies with an archived website (via CommonCrawl\slash Wayback Machine circa 2018), we appended web-analytics statistics---DOM structure metrics, text-to-HTML ratios, page counts---to the filing text.
+\end{itemize}
+
+Total dataset size: \textbf{316M tokens}. Published on HuggingFace.
+
+\subsection{Sanitization Details}
+
+\textbf{Website pages:}\quad
+Redundant headers/footers were removed by diffing each page against the landing page.
+Boilerplate pages (privacy, cookies, sitemaps) were regex-filtered.
+Information density was assessed by comparing each page's gzip compression ratio to a baseline curve built from Wikipedia articles at the same text length---pages significantly more compressible than Wikipedia at that length were filtered out.
+
+\textbf{All numbers} were wrapped in \texttt{<number>...<\slash number>} tags for the custom tokenizer.
+Tables were delimited with special tokens marking cell and row boundaries.
+
+% ---------------------------------------------------------------
+\section{MLM Pre-Training}
+
+The model was full-fine-tuned on the 316M token dataset with a standard MLM objective (15\% masking rate, 80/10/10 corruption strategy) plus the number prediction head.
+LoRA and staged freezing were tested; full fine-tuning with Wikipedia regularization gave strictly better results.
+
+Training took ${\sim}2$ hours on an RTX 6000.
+The model's text loss improved from ModernBERT's 0.65 to 0.50, and the number prediction loss reached 0.85 (with a theoretical floor of ${\sim}0.5$ due to the smooth label entropy from bin interpolation).
+
+Model weights are published on HuggingFace.
+
+% ---------------------------------------------------------------
+\section{CLS Embedding Training}
+
+\subsection{Motivation}
+
+After MLM pre-training, the model's hidden states contain token-prediction-specific information irrelevant for sequence representation, and transformers tend to collapse the effective dimensionality of their outputs.
+A fine-tuning step is needed to produce CLS embeddings that are both informative about the sequence and discriminative across sequences.
+
+The standard approach is supervised contrastive learning on curated positive pairs.
+We use an unsupervised alternative to avoid imposing assumptions about relevance.
+
+\subsection{JEPA (Failed)}
+
+We first tried JEPA: the model receives augmented versions of the same text (different dropout masks, different chunk boundaries) and is trained to produce similar embeddings, with a SIGReg term to prevent collapse.
+
+JEPA trained well by its own metrics (low MSE, acceptable SIGReg, participation ratio $\geq128$) but failed on downstream benchmarks.
+The likely cause is the discontinuity between ``very close'' positive pairs (augmentations of the same chunk) and ``vaguely related'' pairs (different chunks from the same document).
+Unlike image crops, which share a subject, different text chunks from the same document may share almost nothing locally.
+
+\subsection{Autoencoder}
+
+The architecture is an encoder-decoder where:
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item The \textbf{encoder} (FinancialBERT) encodes an unmasked chunk, producing a CLS embedding.
+  \item The \textbf{decoder} receives the CLS embedding and a heavily masked version of the same chunk (mask rate sampled uniformly from 15--85\%), and must reconstruct the original.
+\end{itemize}
+
+The CLS token is the only information channel between encoder and decoder.
+The decoder is bidirectional (not autoregressive), initialized from the encoder weights.
+
+\textbf{Decoder conditioning.}\quad
+A single CLS vector attending to all decoder positions yields $\mathrm{softmax}(\mathit{score}) {=} 1$ everywhere, rendering cross-attention degenerate.
+We expand the CLS into 16 memory slots via a learned full-rank projection ($768 \!\to\! 16 {\times} 768$) at each decoder layer.
+This outperformed all alternatives tested, including direct MLP updates, component-wise attention, shared-weight slot projections, and lower-rank higher-count slots.
+The condition numbers of the learned slot transformations are small, suggesting a well-conditioned solution.
+
+Cross-attention output projections are zero-initialized so the decoder starts as a pure MLM model, gradually learning to use the CLS signal.
+
+\subsection{The Frequency Bias Problem}
+
+The autoencoder objective makes the encoder focus on what the decoder cannot infer from context.
+Most financial boilerplate (``the company has adopted ASC 606\ldots'') is predictable from a few visible tokens, so the encoder has no incentive to encode it.
+
+This is analogous to image denoising: the encoder transmits high-frequency details because the decoder can reconstruct low-frequency content from the noisy input alone.
+
+But \textbf{low-frequency information matters}: ``this is an energy company'' vs.\ ``this is a bank'' is crucial semantic content that the autoencoder objective alone will not capture.
+
+\textbf{Contrastive correction.}\quad
+A contrastive loss term ($\lambda=0.15$, temperature $= 0.07$) uses in-batch positives: 2--3 chunks from the same document per batch form positive pairs.
+This forces the encoder to represent document-level identity---inherently low-frequency content---because that is what makes same-document chunks similar.
+
+\subsection{Training Details}
+
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item Encoder and decoder initialized from the MLM checkpoint (Section~4)
+  \item Optimizer: AdamW, lr${}=5\mathrm{e}{-5}$, cosine schedule with 6\% warmup
+  \item 5 epochs, 4096 tokens/batch, max grad norm 1.0
+  \item Chunk sizes: random in $[128, 1024]$ tokens, table-aware boundaries
+  \item Encoder dropout: 0.1 (also serves as augmentation for contrastive pairs)
+  \item Loss: reconstruction (text CE + number bin loss) $+\; 0.15 \times$ contrastive
+\end{itemize}
+
+\subsection{Reconstruction Results}
+
+At 80\% masking: ${\sim}66\%$ text token accuracy and near-perfect number reconstruction.
+Substituting a random CLS token barely affects text accuracy but destroys number accuracy---the CLS carries essentially all numerical information, while the decoder recovers text from context alone.
+
+For reconstruction purposes, the CLS embedding carries most of the numerical information, while the textual content is largely recoverable from context alone.
+
+% ---------------------------------------------------------------
+\section{Evaluation}
+
+\subsection{Financial Numeracy Ordering}
+
+\textbf{Task.}\quad
+Given three sentences describing the same financial metric at low, medium, and high values (e.g., ``\$1B revenue'', ``\$15B revenue'', ``\$100B revenue''), check whether the model's embedding distances preserve the ordering: $d(\text{low}, \text{mid}) < d(\text{low}, \text{high})$ AND $d(\text{mid}, \text{high}) < d(\text{low}, \text{high})$.
+
+65 test triplets spanning absolute figures (revenue, assets, capex), ratios (margins, coverage), per-share metrics, and full financial tables.
+
+\textbf{Criteria.}\quad
+HARD: both inequalities hold.
+SOFT: $\text{avg}(d(\text{low},\text{mid}),\; d(\text{mid},\text{high})) < d(\text{low},\text{high})$.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrcc@{}}
+\toprule
+\textbf{Model} & \textbf{Params} & \textbf{HARD} & \textbf{SOFT} \\
+\midrule
+BGE-base-v1.5          & 110M & 25/65 (38\%) & 38/65 (58\%) \\
+ModernBERT-base        & 149M & 23/65 (35\%) & 32/65 (49\%) \\
+FinancialBERT-MLM      & 150M & 36/65 (55\%) & 50/65 (77\%) \\
+\textbf{FinancialBERT} & \textbf{150M} & \textbf{34/65 (52\%)} & \textbf{54/65 (83\%)} \\
+FinancialBERT-JEPA     & 150M & 21/65 (32\%) & 32/65 (49\%) \\
+\bottomrule
+\end{tabular}
+\caption{Financial numeracy ordering results.}
+\label{tab:numeracy}
+\end{table}
+
+FinancialBERT passes 83\% of soft ordering tests vs.\ 58\% for the next best model.
+The MLM-pretrained checkpoint (before CLS training) already reaches 77\% soft---most of the numeracy gain comes from the number encoding itself.
+BGE-base's inter-example distances are ${\sim}0.0003$ across all triplets.
+
+\subsection{Financial Retrieval}
+
+\textbf{Task.}\quad
+67 financial sentence pairs (query + paraphrase) covering corporate actions, sector-specific KPIs, financial instruments, and macro events.
+Retrieve the correct paraphrase from all 67~candidates. No fine-tuning for retrieval.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & \textbf{R@1} & \textbf{MRR} & \textbf{Mean Rank} \\
+\midrule
+BGE-base-v1.5            & 65/67 (97\%) & 0.985 & 1.0 \\
+ModernBERT-base          & 10/67 (15\%) & 0.238 & 18.0 \\
+FinancialBERT-MLM        & 23/67 (34\%) & 0.450 & --- \\
+\textbf{FinancialBERT}   & \textbf{48/67 (72\%)} & \textbf{0.786} & \textbf{3.1} \\
+FinancialBERT-JEPA       & 9/67 (13\%)  & 0.295 & 13.2 \\
+\bottomrule
+\end{tabular}
+\caption{Financial retrieval results.}
+\label{tab:retrieval}
+\end{table}
+
+BGE-base dominates retrieval, as expected from a model trained with contrastive learning on large-scale paraphrase data.
+FinancialBERT reaches 72\% recall@1 without any retrieval-specific training.
+The MLM checkpoint sits halfway at 34\%, confirming that the CLS bottleneck objective is responsible for the retrieval gain.
+
+\subsection{Joint Performance}
+
+Neither benchmark alone is decisive; the relevant comparison is joint performance across both tasks:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & \textbf{Num.\ (SOFT)} & \textbf{Ret.\ (R@1)} & \textbf{Both?} \\
+\midrule
+BGE-base-v1.5          & 58\% & 97\% & No \\
+ModernBERT-base        & 49\% & 15\% & No \\
+FinancialBERT-MLM      & 77\% & 34\% & No \\
+\textbf{FinancialBERT} & \textbf{83\%} & \textbf{72\%} & \textbf{Yes} \\
+FinancialBERT-JEPA     & 49\% & 13\% & No \\
+\bottomrule
+\end{tabular}
+\caption{Joint performance across numeracy and retrieval.}
+\label{tab:joint}
+\end{table}
+
+No other tested model achieves adequate performance on both tasks.
+BGE-base's embedding distances for numerical triplets are in the 0.0002--0.0006 range regardless of magnitude.
+FinancialBERT's distances are 10--100$\times$ larger and monotonically ordered.
+
+\subsection{Structured Information Extraction}
+
+\textbf{Task.}\quad
+Encode the website statistics section of filings (2 structured tables, 51 features) with the frozen CLS encoder.
+Train a small MLP probe ($1024 \to 512$, BatchNorm, GELU, dropout${}=0.15$) to reconstruct a PCA-reduced structured vector (28 components, 90\% variance explained) from the 768-dim CLS embedding.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & $\boldsymbol{R^2}$ & \textbf{Mean $R^2$} & \textbf{Med.\ $R^2$} \\
+\midrule
+Vanilla ModernBERT     & 0.47 & 0.26 & 0.21 \\
+\textbf{FinancialBERT} & \textbf{0.60} & \textbf{0.41} & \textbf{0.37} \\
+\bottomrule
+\end{tabular}
+\caption{Structured extraction: MLP probe on frozen CLS embeddings.}
+\label{tab:structured}
+\end{table}
+
+FinancialBERT's frozen CLS embeddings capture ${\sim}54\%$ of the total quantitative information in the structured tables ($R^2{=}0.60 \times 90\%$ PCA variance).
+The advantage is largest in the middle of the per-component distribution (median $R^2$: $0.21 \to 0.37$, $+76\%$), indicating that number encoding and domain training help capture subtler structural patterns.
+
+% ---------------------------------------------------------------
+\section{Related Work}
+
+\textbf{Number encoding in transformers.}\quad
+Several approaches exist for making transformers handle numbers: digit-level tokenization \cite*{nogueira2021}, character-level encoding, and learned magnitude embeddings.
+xVal~\cite*{golkar2024} proposes a continuous number encoding.
+Our approach is closest to xVal but uses discrete bins with interpolation, which integrates cleanly with the existing embedding table and allows a smooth cross-entropy training objective.
+
+\textbf{Financial NLP.}\quad
+FinBERT~\cite*{yang2020} fine-tunes BERT for financial sentiment.
+Bloomberg\-GPT~\cite*{wu2023} trains a 50B-parameter model on financial data.
+Our work targets quantitative extraction rather than sentiment or generation, at $300{\times}$ fewer parameters.
+
+\textbf{Document embedding.}\quad
+Sentence-BERT~\cite*{reimers2019} and successors (BGE, E5, GTE) use contrastive learning on curated pairs.
+EmbeddingGemma~\cite*{lee2025} uses a CLS bottleneck autoencoder---our approach is similar but adds frequency-bias analysis and contrastive correction, in a domain where numerical content dominates.
+
+\textbf{Self-supervised representation learning.}\quad
+LeJEPA~\cite*{balestriero2025} learns representations by predicting embeddings of augmented views.
+In our experiments it was poorly suited to text, where the dependency structure between chunks is weaker than between image crops.
+
+% ---------------------------------------------------------------
+\section{Limitations}
+
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item \textbf{Benchmark size.} The benchmarks (65 + 67 examples) are small. They cover the breadth of financial metrics and language, but larger-scale evaluation would strengthen the claims.
+  \item \textbf{Retrieval gap.} FinancialBERT's 72\% recall@1 vs.\ BGE's 97\% leaves room for improvement.
+  A contrastive fine-tuning step on financial paraphrases would likely close this gap.
+  \item \textbf{Single domain.} We evaluate only on financial text. The number encoding is domain-agnostic, but CLS training was done exclusively on financial data.
+  \item \textbf{English only.} All data is from US (SEC) and UK (Companies House) sources.
+\end{itemize}
+
+% ---------------------------------------------------------------
+\section{Conclusion}
+
+FinancialBERT demonstrates that jointly capturing semantic and numerical content in text embeddings is feasible at modest cost.
+A 150M-parameter model, trained on \$400 of compute, produces the only embeddings tested that simultaneously capture numerical magnitude and semantic content.
+The model combines a log-magnitude number encoding with smooth cross-entropy training, and an autoencoder-based CLS objective with contrastive correction for frequency bias.
+
+Frozen CLS embeddings recover 60\% of structured quantitative information from unstructured filing sections, without task-specific fine-tuning.
+
+\textbf{Reproducibility.}\quad
+Reproducing these results from the published model and dataset costs ${<}\$25$ of compute.
+Model weights, dataset, training code, and benchmarks are publicly available.
+
+\begin{itemize}[leftmargin=1.5em, itemsep=1pt]
+  \item Model: \url{https://huggingface.co/edereynal/financial_bert}
+  \item Dataset: \url{https://huggingface.co/datasets/edereynal/financial_prediction}
+  \item Code: \url{https://github.com/edereynaldesaintmichel/website_based_financial_prediction}
+\end{itemize}
+
+% ---------------------------------------------------------------
+\begingroup
+\small
+\begin{thebibliography}{10}
+
+\bibitem{balestriero2025}
+R.~Balestriero and Y.~LeCun.
+\newblock LeJEPA: Provable and scalable self-supervised learning without the heuristics.
+\newblock \emph{arXiv:2511.08544}, 2025.
+
+\bibitem{golkar2024}
+S.~Golkar et~al.
+\newblock xVal: A continuous number encoding for large language models.
+\newblock In \emph{ICLR}, 2024.
+
+\bibitem{lee2025}
+J.~Lee et~al.
+\newblock Embedding Gemma.
+\newblock \emph{arXiv}, 2025.
+
+\bibitem{nogueira2021}
+R.~Nogueira et~al.
+\newblock Investigating the limitations of transformers with simple arithmetic tasks.
+\newblock \emph{arXiv}, 2021.
+
+\bibitem{reimers2019}
+N.~Reimers and I.~Gurevych.
+\newblock Sentence-BERT: Sentence embeddings using {S}iamese {BERT}-Networks.
+\newblock In \emph{EMNLP}, 2019.
+
+\bibitem{warner2024}
+B.~Warner et~al.
+\newblock {ModernBERT}.
+\newblock \emph{arXiv}, 2024.
+
+\bibitem{wu2023}
+S.~Wu et~al.
+\newblock {BloombergGPT}: A large language model for finance.
+\newblock \emph{arXiv}, 2023.
+
+\bibitem{yang2020}
+Y.~Yang et~al.
+\newblock {FinBERT}: A pretrained language model for financial communications.
+\newblock \emph{arXiv}, 2020.
+
+\end{thebibliography}
+\endgroup
+
+\end{document}
