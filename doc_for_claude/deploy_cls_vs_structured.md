@@ -19,8 +19,10 @@ Two variants share the rendering/loading code in
 
 ## Prerequisites
 
-- `HF_TOKEN` with read access to the `edereynal/financial_prediction` dataset.
-  Used to pull `flat_data.pt` and the T5 encoder checkpoint.
+- `HF_TOKEN` with **write** access to the `edereynal/financial_prediction`
+  dataset. Used to pull `flat_data.pt` and the T5 encoder checkpoint, and to
+  upload the trained MLP at the end of the run (see step 7 / Notes). Read-only
+  is enough if you pass `--no-upload`.
 
 ## Steps
 
@@ -98,8 +100,18 @@ Two variants share the rendering/loading code in
 
 - Single-GPU, no DDP. Both encoders are frozen / off-the-shelf and run in
   `torch.no_grad()`.
-- Eval-only — no checkpoints are produced. Results (R² / correlation per PCA
-  component) are printed to stdout; capture the log if you want to keep them.
+- Results (R² / correlation per PCA component) are printed to stdout; capture
+  the log if you want to keep them.
+- At the end of each run the best MLP is saved locally and uploaded to the HF
+  dataset repo. The bundle holds the MLP `state_dict` + config plus everything
+  needed to turn its output back into real financials (PCA basis and per-feature
+  mean/std), `feature_names`, and `metrics`. Destinations:
+  - FinancialBERT → `mlp/cls_to_structured_financialbert.pt`
+  - vanilla ModernBERT → `mlp/cls_to_structured_vanilla.pt`
+
+  Override with `--save-path` (local) / `--hf-repo-path` (in-repo), or skip the
+  upload with `--no-upload` (still writes the local file). Upload failures are
+  non-fatal — the local file is kept either way.
 - Train/val split is a deterministic seeded permutation over row indices
   (`split_indices`, seed 42), so both variants and repeated runs see the same
   split. Tune with `--val-ratio` (default `0.1`).

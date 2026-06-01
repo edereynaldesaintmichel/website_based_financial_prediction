@@ -5,7 +5,7 @@ SEC-financials task as cls_vs_structured.py.
 Each row of `flat_data.pt` is rendered as an HTML table of (field name, value)
 pairs — field names humanised from CamelCase, values written in US notation
 ("1,200" for 1.2e3) as plain text — then encoded through vanilla ModernBERT. We
-fit Ridge / MLP from the CLS embedding to PCA(structured financials).
+fit an MLP from the CLS embedding to PCA(structured financials).
 
 Usage:
     python -m final_training_pipeline.cls_vs_structured_vanilla \
@@ -19,7 +19,6 @@ import time
 import numpy as np
 import torch
 from sklearn.decomposition import PCA
-from sklearn.linear_model import Ridge
 from transformers import AutoTokenizer, AutoModel
 from tqdm import tqdm
 
@@ -29,7 +28,7 @@ from final_training_pipeline.sec_table_data import (
     load_flat_data, build_target_matrix, humanize, render_table_vanilla,
 )
 from final_training_pipeline.cls_vs_structured import (
-    split_indices, eval_regression, build_mlp, train_mlp,
+    split_indices, eval_regression, build_mlp, train_mlp, save_and_upload_mlp,
 )
 
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
@@ -95,6 +94,12 @@ def main():
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--max-samples", type=int, default=None,
                         help="Cap number of rows used (default: all ≈335k)")
+    parser.add_argument("--save-path", default="checkpoints/mlp_cls_to_structured_vanilla.pt",
+                        help="Local path to save the best MLP bundle")
+    parser.add_argument("--hf-repo-path", default="mlp/cls_to_structured_vanilla.pt",
+                        help="Destination path inside the HF dataset repo")
+    parser.add_argument("--no-upload", action="store_true",
+                        help="Save the MLP locally but skip the HF upload")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -156,14 +161,7 @@ def main():
     print(f"\nPCA: {len(feature_names)} features → {n_components} components "
           f"({pca.explained_variance_ratio_.sum():.2%} variance explained)")
 
-    # --- Ridge baseline ---
-    print("\nFitting Ridge regression...")
-    ridge = Ridge(alpha=1.0)
-    ridge.fit(train_cls, train_pca)
-    pred_linear = ridge.predict(val_cls)
-    eval_regression(val_pca, pred_linear, "Ridge (vanilla CLS → PCA)")
-
-    # --- Best MLP: 10k epochs ---
+    # --- MLP: 10k epochs ---
     print(f"\n{'='*60}")
     print("MLP [1024→512] drop=0.1 lr=5e-4 — 10k epochs")
     print(f"{'='*60}")
@@ -179,6 +177,24 @@ def main():
     )
     n_params = sum(p.numel() for p in mlp_model.parameters())
     r2, comp_r2, comp_corr = eval_regression(val_pca, pred, "MLP [1024→512] vanilla ModernBERT (10k ep)")
+
+    save_and_upload_mlp(
+        mlp_model,
+        input_dim=train_cls.shape[1],
+        output_dim=train_pca.shape[1],
+        hidden_dims=[1024, 512],
+        dropout=0.1,
+        batchnorm=True,
+        pca=pca,
+        mean=mean,
+        std=std,
+        feature_names=feature_names,
+        metrics={"r2": float(r2), "mean_corr": float(np.mean(comp_corr)),
+                 "val_loss": float(best_val), "n_params": int(n_params)},
+        local_path=args.save_path,
+        repo_path=args.hf_repo_path,
+        upload=not args.no_upload,
+    )
 
     print(f"\n\n{'='*60}")
     print("SUMMARY")

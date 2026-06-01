@@ -6,9 +6,7 @@ Each row of `flat_data.pt` (≈335k company-years) is rendered as an HTML table 
 (field name, value) pairs — field names humanised from CamelCase ("costOfRevenue"
 → "Cost of Revenue"), values wrapped in <number> tags so the tokenizer encodes
 them as log-magnitude number tokens. The table is encoded through the frozen
-encoder; we then fit:
-  1. Ridge regression   CLS → PCA(structured financials)
-  2. 1-layer MLP         CLS → PCA(structured financials)
+encoder; we then fit an MLP   CLS → PCA(structured financials).
 
 Reports per-component and aggregate R² / Pearson correlation.
 
@@ -27,7 +25,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 from sklearn.decomposition import PCA
-from sklearn.linear_model import Ridge
 from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -40,6 +37,56 @@ from final_training_pipeline.sec_table_data import (
 from chunk_utils import pad_and_collate, get_token_info
 
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
+
+HF_REPO_ID = "edereynal/financial_prediction"
+HF_REPO_TYPE = "dataset"
+
+
+# ── Save & upload trained MLP ────────────────────────────────────────────────
+
+def save_and_upload_mlp(model, input_dim, output_dim, hidden_dims, dropout,
+                        batchnorm, pca, mean, std, feature_names, metrics,
+                        local_path, repo_path, upload=True):
+    """Persist the best MLP plus everything needed to reproduce predictions.
+
+    The MLP maps a CLS embedding to normalized PCA components, so to recover
+    real structured financials a consumer also needs the PCA basis and the
+    per-feature mean/std. We bundle all of it into one .pt file and (optionally)
+    push it to the HF dataset repo.
+    """
+    payload = {
+        "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "config": {
+            "input_dim": input_dim,
+            "output_dim": output_dim,
+            "hidden_dims": list(hidden_dims),
+            "dropout": dropout,
+            "batchnorm": batchnorm,
+        },
+        "pca_components": np.asarray(pca.components_),
+        "pca_mean": np.asarray(pca.mean_),
+        "feature_mean": np.asarray(mean),
+        "feature_std": np.asarray(std),
+        "feature_names": list(feature_names),
+        "metrics": metrics,
+    }
+    os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+    torch.save(payload, local_path)
+    print(f"\nSaved best MLP to {local_path}")
+
+    if not upload:
+        return
+    try:
+        from huggingface_hub import HfApi
+        HfApi().upload_file(
+            path_or_fileobj=local_path,
+            path_in_repo=repo_path,
+            repo_id=HF_REPO_ID,
+            repo_type=HF_REPO_TYPE,
+        )
+        print(f"Uploaded to HF: {HF_REPO_ID}/{repo_path} (repo_type={HF_REPO_TYPE})")
+    except Exception as e:
+        print(f"HF upload failed for {repo_path} (non-fatal): {e}")
 
 
 # ── Build chunks from SEC rows ───────────────────────────────────────────────
@@ -240,6 +287,12 @@ def main():
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--max-samples", type=int, default=None,
                         help="Cap number of rows used (default: all ≈335k)")
+    parser.add_argument("--save-path", default="checkpoints/mlp_cls_to_structured_financialbert.pt",
+                        help="Local path to save the best MLP bundle")
+    parser.add_argument("--hf-repo-path", default="mlp/cls_to_structured_financialbert.pt",
+                        help="Destination path inside the HF dataset repo")
+    parser.add_argument("--no-upload", action="store_true",
+                        help="Save the MLP locally but skip the HF upload")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -301,30 +354,14 @@ def main():
     print(f"\nPCA: {len(feature_names)} features → {n_components} components "
           f"({pca.explained_variance_ratio_.sum():.2%} variance explained)")
 
-    # --- 1. Ridge baseline ---
-    print("\nFitting Ridge regression...")
-    ridge = Ridge(alpha=1.0)
-    ridge.fit(train_cls, train_pca)
-    pred_linear = ridge.predict(val_cls)
-    eval_regression(val_pca, pred_linear, "Ridge (CLS → PCA)")
-
-    # --- 2. Shuffled baseline ---
-    print("\nBaseline: shuffled CLS embeddings...")
-    rng = np.random.default_rng(42)
-    shuffled_cls = train_cls[rng.permutation(len(train_cls))]
-    ridge_baseline = Ridge(alpha=1.0)
-    ridge_baseline.fit(shuffled_cls, train_pca)
-    pred_baseline = ridge_baseline.predict(val_cls)
-    eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
-
-    # --- 3. Smaller MLP: 10k epochs, no early stopping ---
+    # --- MLP: 10k epochs, no early stopping ---
     print(f"\n{'='*60}")
-    print("[512→256] drop=0.1 lr=5e-4 — 10k epochs, no early stop")
+    print("[1024→512] drop=0.1 lr=5e-4 — 10k epochs, no early stop")
     print(f"{'='*60}")
 
     pred, model, best_val = train_mlp(
         train_cls, train_pca, val_cls, val_pca,
-        hidden_dims=[512, 256],
+        hidden_dims=[1024, 512],
         dropout=0.1,
         lr=5e-4,
         weight_decay=1e-2,
@@ -332,14 +369,32 @@ def main():
         patience=10000,
     )
     n_params = sum(p.numel() for p in model.parameters())
-    r2, comp_r2, comp_corr = eval_regression(val_pca, pred, "MLP [512→256] drop=0.1 lr=5e-4 (10k epochs)")
+    r2, comp_r2, comp_corr = eval_regression(val_pca, pred, "MLP [1024→512] drop=0.1 lr=5e-4 (10k epochs)")
+
+    save_and_upload_mlp(
+        model,
+        input_dim=train_cls.shape[1],
+        output_dim=train_pca.shape[1],
+        hidden_dims=[1024, 512],
+        dropout=0.1,
+        batchnorm=True,
+        pca=pca,
+        mean=mean,
+        std=std,
+        feature_names=feature_names,
+        metrics={"r2": float(r2), "mean_corr": float(np.mean(comp_corr)),
+                 "val_loss": float(best_val), "n_params": int(n_params)},
+        local_path=args.save_path,
+        repo_path=args.hf_repo_path,
+        upload=not args.no_upload,
+    )
 
     print(f"\n\n{'='*60}")
     print("SUMMARY")
     print(f"{'='*60}")
     print(f"{'Config':<55s} {'R²':>8s} {'Corr':>8s} {'Params':>8s} {'ValLoss':>8s}")
     print("-" * 89)
-    print(f"{'MLP [512→256] drop=0.1 lr=5e-4 (10k ep)':<55s} {r2:>8.4f} {np.mean(comp_corr):>8.4f} {n_params:>8d} {best_val:>8.4f}")
+    print(f"{'MLP [1024→512] drop=0.1 lr=5e-4 (10k ep)':<55s} {r2:>8.4f} {np.mean(comp_corr):>8.4f} {n_params:>8d} {best_val:>8.4f}")
 
 
 if __name__ == "__main__":
