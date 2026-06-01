@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import ModernBertModel, ModernBertPreTrainedModel, ModernBertConfig, ModernBertForMaskedLM, AutoTokenizer
 from typing import List, Tuple, Union, Optional, Dict, Any
+from functools import lru_cache
 import re
 import math
 from bs4 import BeautifulSoup
@@ -80,6 +81,14 @@ class FinancialBertTokenizer:
         self.unk_token_id = self.base_tokenizer.unk_token_id
         self.number_placeholder_id = self.unk_token_id or 0
 
+        # Memoize base-tokenizer calls. After number-stripping, `processed_text`
+        # is extremely low-cardinality (fixed field labels, "§"/"-§" value cells,
+        # a few years/currencies) but is otherwise recomputed millions of times.
+        # The call is a deterministic, stateless function of `processed_text`, so
+        # caching is transparent. Bounded so high-cardinality (e.g. MLM web text)
+        # use can't grow it without limit.
+        self._base_tokenize = lru_cache(maxsize=100_000)(self._base_tokenize_uncached)
+
     @property
     def vocab_size(self) -> int:
         return len(self.base_tokenizer)
@@ -98,6 +107,22 @@ class FinancialBertTokenizer:
             log_val = math.log10(abs_val)
 
         return max(self.magnitude_min, min(log_val, self.magnitude_max))
+
+    def _base_tokenize_uncached(self, processed_text: str) -> Dict[str, List]:
+        """Raw base-tokenizer call (memoized via self._base_tokenize).
+
+        Returns a cached dict — callers must treat it as read-only.
+        """
+        encoded = self.base_tokenizer(
+            processed_text,
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+            return_tensors=None,
+        )
+        return {
+            "input_ids": encoded["input_ids"],
+            "offset_mapping": encoded["offset_mapping"],
+        }
 
     def _tokenize_text_fragment(self, text: str) -> Dict[str, List]:
         """Tokenize a plain text fragment (no special tokens, no table handling)."""
@@ -123,12 +148,7 @@ class FinancialBertTokenizer:
             number_char_positions.append(start)
             offset += len(placeholder) - (num_info["end"] - num_info["start"])
 
-        encoded = self.base_tokenizer(
-            processed_text,
-            add_special_tokens=False,
-            return_offsets_mapping=True,
-            return_tensors=None
-        )
+        encoded = self._base_tokenize(processed_text)
 
         input_ids = encoded["input_ids"]
         offset_mapping = encoded["offset_mapping"]
@@ -161,6 +181,66 @@ class FinancialBertTokenizer:
             "input_ids": result_input_ids,
             "is_number_mask": is_number_mask,
             "number_values": number_values,
+        }
+
+    def _emit_table(self, grid_rows, all_ids, all_is_num, all_num_vals):
+        """Append table tokens for `grid_rows` (list of rows; each a list of cell
+        HTML strings) to the running token lists, with the same START/cell/TAB/
+        NEWLINE/END structure as the original table branch."""
+        all_ids.append(TABLE_START_ID)
+        all_is_num.append(0)
+        all_num_vals.append(0.0)
+
+        for cells in grid_rows:
+            for cell_html in cells:
+                seg = self._tokenize_text_fragment(cell_html)
+                all_ids.extend(seg["input_ids"])
+                all_is_num.extend(seg["is_number_mask"])
+                all_num_vals.extend(seg["number_values"])
+
+                all_ids.append(TAB_ID)
+                all_is_num.append(0)
+                all_num_vals.append(0.0)
+
+            all_ids.append(NEWLINE_ID)
+            all_is_num.append(0)
+            all_num_vals.append(0.0)
+
+        all_ids.append(TABLE_END_ID)
+        all_is_num.append(0)
+        all_num_vals.append(0.0)
+
+    def tokenize_table_rows(self, grid_rows, max_length: Optional[int] = None,
+                            add_special_tokens: bool = True) -> Dict[str, List]:
+        """Tokenize a single table given directly as `grid_rows` (list of rows;
+        each a list of cell-content strings), bypassing HTML rendering + the
+        BeautifulSoup parse in `parse_table_grid`.
+
+        Produces output identical to calling this tokenizer on the equivalent
+        ``<table>…</table>`` string (verified row-for-row), but far cheaper since
+        self-generated tables don't need a general HTML parser. Returns the
+        single-example dict of plain lists (no batching / padding)."""
+        all_ids: List[int] = []
+        all_is_num: List[int] = []
+        all_num_vals: List = []
+        self._emit_table(grid_rows, all_ids, all_is_num, all_num_vals)
+
+        if add_special_tokens:
+            cls_id = self.base_tokenizer.cls_token_id
+            sep_id = self.base_tokenizer.sep_token_id
+            all_ids = [cls_id] + all_ids + [sep_id]
+            all_is_num = [0] + all_is_num + [0]
+            all_num_vals = [0.0] + all_num_vals + [0.0]
+
+        if max_length is not None and len(all_ids) > max_length:
+            all_ids = all_ids[:max_length]
+            all_is_num = all_is_num[:max_length]
+            all_num_vals = all_num_vals[:max_length]
+
+        return {
+            "input_ids": all_ids,
+            "is_number_mask": all_is_num,
+            "number_values": all_num_vals,
         }
 
     def _tokenize_single(self, text: str, add_special_tokens: bool = True) -> Dict[str, List]:
@@ -199,33 +279,8 @@ class FinancialBertTokenizer:
                 all_num_vals.extend(seg["number_values"])
             else:
                 grid = parse_table_grid(content)
-
-                # TABLE_START marker
-                all_ids.append(TABLE_START_ID)
-                all_is_num.append(0)
-                all_num_vals.append(0.0)
-
-                for row_cells in grid:
-                    for _, cell_html in row_cells:
-                        seg = self._tokenize_text_fragment(cell_html)
-                        all_ids.extend(seg["input_ids"])
-                        all_is_num.extend(seg["is_number_mask"])
-                        all_num_vals.extend(seg["number_values"])
-
-                        # Tab delimiter between cells
-                        all_ids.append(TAB_ID)
-                        all_is_num.append(0)
-                        all_num_vals.append(0.0)
-
-                    # Newline delimiter after each row
-                    all_ids.append(NEWLINE_ID)
-                    all_is_num.append(0)
-                    all_num_vals.append(0.0)
-
-                # TABLE_END marker
-                all_ids.append(TABLE_END_ID)
-                all_is_num.append(0)
-                all_num_vals.append(0.0)
+                grid_rows = [[cell_html for _, cell_html in row] for row in grid]
+                self._emit_table(grid_rows, all_ids, all_is_num, all_num_vals)
 
         if add_special_tokens:
             cls_id = self.base_tokenizer.cls_token_id

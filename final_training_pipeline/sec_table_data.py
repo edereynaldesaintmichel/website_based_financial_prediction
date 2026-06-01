@@ -113,8 +113,10 @@ def format_us(v) -> str:
 
 # ── Table rendering ──────────────────────────────────────────────────────────
 
-def _rows(row, fields, labels, idx_to_currency, number_fmt):
-    cells = []
+def _cell_pairs(row, fields, labels, idx_to_currency, number_fmt):
+    """(label, value-string) pair for each field — the cell contents of the
+    rendered table, before any HTML wrapping."""
+    pairs = []
     for i, f in enumerate(fields):
         v = row[i].item()
         if f == CURRENCY_FIELD:
@@ -123,8 +125,23 @@ def _rows(row, fields, labels, idx_to_currency, number_fmt):
             val = str(int(_safe(v)))
         else:
             val = number_fmt(v)
-        cells.append(f"<tr><td>{labels[i]}</td><td>{val}</td></tr>")
-    return cells
+        pairs.append((labels[i], val))
+    return pairs
+
+
+def _rows(row, fields, labels, idx_to_currency, number_fmt):
+    return [f"<tr><td>{label}</td><td>{val}</td></tr>"
+            for label, val in _cell_pairs(row, fields, labels, idx_to_currency, number_fmt)]
+
+
+def table_rows_financialbert(row, fields, labels, idx_to_currency):
+    """Cell-content grid (list of [label, value] rows) for the FinancialBERT
+    table — feeds tokenizer.tokenize_table_rows, skipping HTML render + parse.
+
+    Equivalent to render_table_financialbert followed by parse_table_grid, but
+    without building/parsing the HTML string."""
+    return [[label, val] for label, val
+            in _cell_pairs(row, fields, labels, idx_to_currency, _number_tag)]
 
 
 def _number_tag(v) -> str:

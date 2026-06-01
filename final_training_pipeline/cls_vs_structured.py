@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from financial_bert import FinancialBertTokenizer
 from final_training_pipeline.web_stats_model import build_web_stats_predictor
 from final_training_pipeline.sec_table_data import (
-    load_flat_data, build_target_matrix, humanize, render_table_financialbert,
+    load_flat_data, build_target_matrix, humanize, table_rows_financialbert,
 )
 from chunk_utils import pad_and_collate, get_token_info
 
@@ -92,18 +92,21 @@ def save_and_upload_mlp(model, input_dim, output_dim, hidden_dims, dropout,
 # ── Build chunks from SEC rows ───────────────────────────────────────────────
 
 def build_chunks(data, indices, fields, labels, idx_to_currency, tokenizer,
-                 max_length, render):
-    """Render each selected row as an HTML table and tokenize it into a chunk."""
+                 max_length, build_rows):
+    """Tokenize each selected row's financial table into a chunk.
+
+    Uses the direct (label, value) cell grid + tokenizer.tokenize_table_rows,
+    skipping HTML rendering and the BeautifulSoup parse (~13x faster, identical
+    tokens — see _verify_cache.py)."""
     chunks = []
     for i in tqdm(indices, desc="  Tokenizing", unit="row"):
-        html = render(data[i], fields, labels, idx_to_currency)
-        enc = tokenizer(html, padding=False, truncation=True,
-                        max_length=max_length, return_tensors=None)
-        ids = enc["input_ids"][0]
+        rows = build_rows(data[i], fields, labels, idx_to_currency)
+        enc = tokenizer.tokenize_table_rows(rows, max_length=max_length)
+        ids = enc["input_ids"]
         chunks.append({
             "input_ids": torch.tensor(ids, dtype=torch.long),
-            "is_number_mask": torch.tensor(enc["is_number_mask"][0], dtype=torch.bool),
-            "number_values": torch.tensor(enc["number_values"][0], dtype=torch.float32),
+            "is_number_mask": torch.tensor(enc["is_number_mask"], dtype=torch.bool),
+            "number_values": torch.tensor(enc["number_values"], dtype=torch.float32),
             "seq_length": len(ids),
         })
     return chunks
@@ -322,10 +325,10 @@ def main():
     # --- Render + tokenize + encode ---
     print("\nRendering & tokenizing train tables...")
     train_chunks = build_chunks(data, train_idx, fields, labels, idx_to_currency,
-                                tokenizer, args.max_length, render_table_financialbert)
+                                tokenizer, args.max_length, table_rows_financialbert)
     print("Rendering & tokenizing val tables...")
     val_chunks = build_chunks(data, val_idx, fields, labels, idx_to_currency,
-                              tokenizer, args.max_length, render_table_financialbert)
+                              tokenizer, args.max_length, table_rows_financialbert)
 
     print("\nEncoding train set...")
     t0 = time.time()
