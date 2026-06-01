@@ -301,27 +301,20 @@ def main():
     print(f"\nPCA: {len(feature_names)} features → {n_components} components "
           f"({pca.explained_variance_ratio_.sum():.2%} variance explained)")
 
-    # --- Normalize CLS embeddings ---
-    cls_mean = train_cls.mean(axis=0)
-    cls_std = train_cls.std(axis=0)
-    cls_std[cls_std < 1e-8] = 1.0
-    train_cls_norm = (train_cls - cls_mean) / cls_std
-    val_cls_norm = (val_cls - cls_mean) / cls_std
-
     # --- 1. Ridge baseline ---
     print("\nFitting Ridge regression...")
     ridge = Ridge(alpha=1.0)
-    ridge.fit(train_cls_norm, train_pca)
-    pred_linear = ridge.predict(val_cls_norm)
+    ridge.fit(train_cls, train_pca)
+    pred_linear = ridge.predict(val_cls)
     eval_regression(val_pca, pred_linear, "Ridge (CLS → PCA)")
 
     # --- 2. Shuffled baseline ---
     print("\nBaseline: shuffled CLS embeddings...")
     rng = np.random.default_rng(42)
-    shuffled_cls = train_cls_norm[rng.permutation(len(train_cls_norm))]
+    shuffled_cls = train_cls[rng.permutation(len(train_cls))]
     ridge_baseline = Ridge(alpha=1.0)
     ridge_baseline.fit(shuffled_cls, train_pca)
-    pred_baseline = ridge_baseline.predict(val_cls_norm)
+    pred_baseline = ridge_baseline.predict(val_cls)
     eval_regression(val_pca, pred_baseline, "Baseline (shuffled CLS, Ridge)")
 
     # --- 3. Smaller MLP: 10k epochs, no early stopping ---
@@ -330,7 +323,7 @@ def main():
     print(f"{'='*60}")
 
     pred, model, best_val = train_mlp(
-        train_cls_norm, train_pca, val_cls_norm, val_pca,
+        train_cls, train_pca, val_cls, val_pca,
         hidden_dims=[512, 256],
         dropout=0.1,
         lr=5e-4,

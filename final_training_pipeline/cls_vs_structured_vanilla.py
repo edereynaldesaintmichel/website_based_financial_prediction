@@ -156,18 +156,11 @@ def main():
     print(f"\nPCA: {len(feature_names)} features → {n_components} components "
           f"({pca.explained_variance_ratio_.sum():.2%} variance explained)")
 
-    # --- Normalize CLS embeddings ---
-    cls_mean = train_cls.mean(axis=0)
-    cls_std = train_cls.std(axis=0)
-    cls_std[cls_std < 1e-8] = 1.0
-    train_cls_norm = (train_cls - cls_mean) / cls_std
-    val_cls_norm = (val_cls - cls_mean) / cls_std
-
     # --- Ridge baseline ---
     print("\nFitting Ridge regression...")
     ridge = Ridge(alpha=1.0)
-    ridge.fit(train_cls_norm, train_pca)
-    pred_linear = ridge.predict(val_cls_norm)
+    ridge.fit(train_cls, train_pca)
+    pred_linear = ridge.predict(val_cls)
     eval_regression(val_pca, pred_linear, "Ridge (vanilla CLS → PCA)")
 
     # --- Best MLP: 10k epochs ---
@@ -176,7 +169,7 @@ def main():
     print(f"{'='*60}")
 
     pred, mlp_model, best_val = train_mlp(
-        train_cls_norm, train_pca, val_cls_norm, val_pca,
+        train_cls, train_pca, val_cls, val_pca,
         hidden_dims=[1024, 512],
         dropout=0.1,
         lr=5e-4,
