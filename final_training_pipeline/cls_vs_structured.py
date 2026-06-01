@@ -169,6 +169,87 @@ def encode_chunks(predictor, chunks, token_budget, device):
     return out.numpy()
 
 
+# ── CLS embedding cache ──────────────────────────────────────────────────────
+# Encoding ≈335k tables through the frozen encoder is the run's bottleneck, so
+# CLS embeddings are persisted full-N (indexed by original row index) and
+# mirrored to the HF dataset repo. A fingerprint ties the cache to the encoder
+# weights / tokenization that produced it; a mismatch forces a clean recompute.
+
+CLS_EMB_DIM = 768
+
+
+def _encoder_fingerprint(checkpoint_path, max_length, n_rows):
+    """Identity of the (encoder, tokenization, dataset) that produced a cache.
+
+    Embeddings are only valid for the exact checkpoint + max_length + row count
+    they were computed with, so any change here invalidates the cache."""
+    st = os.stat(checkpoint_path)
+    return (f"{os.path.basename(checkpoint_path)}|size={st.st_size}"
+            f"|maxlen={max_length}|rows={n_rows}|dim={CLS_EMB_DIM}")
+
+
+def load_cls_cache(local_path, hf_path, fingerprint, n_rows):
+    """Return (embeddings (N, 768) float32, computed_mask (N,) bool).
+
+    Prefers the local file, falling back to a download from the HF dataset repo.
+    On a missing/corrupt/fingerprint-mismatched cache, returns an empty cache
+    (all rows uncomputed) so the caller recomputes from scratch."""
+    path = local_path if os.path.exists(local_path) else None
+    if path is None:
+        try:
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(repo_id=HF_REPO_ID, repo_type=HF_REPO_TYPE,
+                                   filename=hf_path)
+            print(f"  Downloaded CLS cache from HF: {HF_REPO_ID}/{hf_path}")
+        except Exception as e:
+            print(f"  No CLS cache available ({e}); computing from scratch.")
+
+    if path and os.path.exists(path):
+        try:
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+        except Exception as e:
+            print(f"  CLS cache unreadable ({e}); computing from scratch.")
+            blob = None
+        if blob is not None:
+            if blob.get("fingerprint") == fingerprint and \
+                    blob["embeddings"].shape == (n_rows, CLS_EMB_DIM):
+                mask = blob["computed_mask"].numpy()
+                print(f"  Loaded CLS cache: {int(mask.sum())}/{n_rows} rows cached.")
+                return blob["embeddings"].numpy().astype(np.float32), mask
+            print(f"  CLS cache fingerprint/shape mismatch; recomputing "
+                  f"(cache={blob.get('fingerprint')!r} vs wanted={fingerprint!r}).")
+
+    return (np.zeros((n_rows, CLS_EMB_DIM), dtype=np.float32),
+            np.zeros(n_rows, dtype=bool))
+
+
+def save_and_upload_cls_cache(embeddings, computed_mask, fingerprint,
+                              local_path, hf_path, upload=True):
+    """Persist the CLS cache locally and (optionally) mirror it to HF."""
+    payload = {
+        "embeddings": torch.from_numpy(embeddings),
+        "computed_mask": torch.from_numpy(computed_mask),
+        "fingerprint": fingerprint,
+    }
+    os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+    torch.save(payload, local_path)
+    print(f"  Saved CLS cache to {local_path} ({int(computed_mask.sum())} rows).")
+
+    if not upload:
+        return
+    try:
+        from huggingface_hub import HfApi
+        HfApi().upload_file(
+            path_or_fileobj=local_path,
+            path_in_repo=hf_path,
+            repo_id=HF_REPO_ID,
+            repo_type=HF_REPO_TYPE,
+        )
+        print(f"  Uploaded CLS cache to HF: {HF_REPO_ID}/{hf_path}")
+    except Exception as e:
+        print(f"  CLS cache upload failed (non-fatal): {e}")
+
+
 # ── Evaluation ───────────────────────────────────────────────────────────────
 
 def eval_regression(Y_true, Y_pred, label):
@@ -295,7 +376,13 @@ def main():
     parser.add_argument("--hf-repo-path", default="mlp/cls_to_structured_financialbert.pt",
                         help="Destination path inside the HF dataset repo")
     parser.add_argument("--no-upload", action="store_true",
-                        help="Save the MLP locally but skip the HF upload")
+                        help="Save artifacts locally but skip the HF upload")
+    parser.add_argument("--cls-cache", default="checkpoints/cls_cache_financialbert.pt",
+                        help="Local path for the cached CLS embeddings")
+    parser.add_argument("--cls-cache-hf-path", default="cls/cls_cache_financialbert.pt",
+                        help="Destination path inside the HF dataset repo for the CLS cache")
+    parser.add_argument("--no-cls-cache", action="store_true",
+                        help="Disable the CLS embedding cache (always recompute, never load/save)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -317,31 +404,57 @@ def main():
     train_structured = structured[train_idx]
     val_structured = structured[val_idx]
 
-    # --- Build encoder ---
-    print("\nBuilding encoder...")
-    tokenizer = FinancialBertTokenizer(PRETRAINED_ID)
-    predictor = build_web_stats_predictor(args.encoder_checkpoint, device).to(device)
+    # --- Resolve CLS embeddings (cache-aware) ---
+    # Encoding is the bottleneck, so reuse cached embeddings and only encode the
+    # rows still missing from the cache, then write the extended cache back.
+    fingerprint = _encoder_fingerprint(args.encoder_checkpoint, args.max_length,
+                                       data.shape[0])
+    needed = np.unique(np.concatenate([train_idx, val_idx]))
 
-    # --- Render + tokenize + encode ---
-    print("\nRendering & tokenizing train tables...")
-    train_chunks = build_chunks(data, train_idx, fields, labels, idx_to_currency,
-                                tokenizer, args.max_length, table_rows_financialbert)
-    print("Rendering & tokenizing val tables...")
-    val_chunks = build_chunks(data, val_idx, fields, labels, idx_to_currency,
+    if args.no_cls_cache:
+        cls_all = np.zeros((data.shape[0], CLS_EMB_DIM), dtype=np.float32)
+        computed = np.zeros(data.shape[0], dtype=bool)
+    else:
+        print("\nLoading CLS embedding cache...")
+        cls_all, computed = load_cls_cache(
+            args.cls_cache, args.cls_cache_hf_path, fingerprint, data.shape[0])
+
+    missing = needed[~computed[needed]]
+    print(f"  CLS cache: {len(needed) - len(missing)}/{len(needed)} needed rows "
+          f"cached, {len(missing)} to encode.")
+
+    if len(missing) > 0:
+        # --- Build encoder ---
+        print("\nBuilding encoder...")
+        tokenizer = FinancialBertTokenizer(PRETRAINED_ID)
+        predictor = build_web_stats_predictor(args.encoder_checkpoint, device).to(device)
+
+        # --- Render + tokenize + encode (only the uncached rows) ---
+        print("\nRendering & tokenizing tables...")
+        chunks = build_chunks(data, missing, fields, labels, idx_to_currency,
                               tokenizer, args.max_length, table_rows_financialbert)
 
-    print("\nEncoding train set...")
-    t0 = time.time()
-    train_cls = encode_chunks(predictor, train_chunks, args.token_budget, device)
-    print(f"  {train_cls.shape} ({time.time() - t0:.1f}s)")
+        print("\nEncoding...")
+        t0 = time.time()
+        new_cls = encode_chunks(predictor, chunks, args.token_budget, device)
+        print(f"  {new_cls.shape} ({time.time() - t0:.1f}s)")
 
-    print("Encoding val set...")
-    t0 = time.time()
-    val_cls = encode_chunks(predictor, val_chunks, args.token_budget, device)
-    print(f"  {val_cls.shape} ({time.time() - t0:.1f}s)")
+        cls_all[missing] = new_cls
+        computed[missing] = True
 
-    del predictor
-    torch.cuda.empty_cache()
+        del predictor
+        torch.cuda.empty_cache()
+
+        if not args.no_cls_cache:
+            print("\nSaving CLS embedding cache...")
+            save_and_upload_cls_cache(
+                cls_all, computed, fingerprint,
+                args.cls_cache, args.cls_cache_hf_path, upload=not args.no_upload)
+    else:
+        print("  All needed CLS embeddings served from cache; skipping encoding.")
+
+    train_cls = cls_all[train_idx]
+    val_cls = cls_all[val_idx]
 
     # --- Normalize structured features & PCA ---
     mean = train_structured.mean(axis=0)

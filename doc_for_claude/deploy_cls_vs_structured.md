@@ -100,6 +100,18 @@ Two variants share the rendering/loading code in
 
 - Single-GPU, no DDP. Both encoders are frozen / off-the-shelf and run in
   `torch.no_grad()`.
+- **CLS embedding cache.** Encoding ≈335k tables is the run's bottleneck, so the
+  CLS embeddings are cached full-N (indexed by original row index) at
+  `--cls-cache` (default `checkpoints/cls_cache_financialbert.pt`) and mirrored
+  to the HF dataset repo at `--cls-cache-hf-path` (default
+  `cls/cls_cache_financialbert.pt`). On startup the cache is loaded
+  local→HF; only rows still missing are encoded, then the extended cache is
+  written back and re-uploaded. A fingerprint (encoder checkpoint name + size,
+  `max_length`, row count) ties the cache to what produced it — any mismatch
+  forces a clean recompute. So the first full run pays the encoding cost once;
+  later runs (e.g. PCA/MLP-hyperparameter sweeps) load embeddings in seconds.
+  Pass `--no-cls-cache` to disable, or `--no-upload` to keep the cache local
+  only. The HF cache needs the same write-access `HF_TOKEN` as the MLP upload.
 - Results (R² / correlation per PCA component) are printed to stdout; capture
   the log if you want to keep them.
 - At the end of each run the best MLP is saved locally and uploaded to the HF

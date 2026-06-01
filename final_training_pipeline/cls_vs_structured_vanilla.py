@@ -56,10 +56,23 @@ def _encode_vanilla_batch(model, encoded, indices, out, pad_id, device):
         out[orig_i] = cls_emb[batch_i].cpu()
 
 
+def _tokenize_all(tokenizer, texts, max_length, chunk=2000):
+    """Tokenize texts via the fast tokenizer's native multi-core batch path.
+
+    Calling the tokenizer once per text runs single-threaded (no parallelism
+    within one short sequence); handing it a list lets the Rust tokenizer spread
+    work across all CPU cores. Chunked to bound peak memory and show progress."""
+    encoded = []
+    for s in tqdm(range(0, len(texts), chunk), desc="  Tokenizing", unit="chunk"):
+        batch = tokenizer(texts[s:s + chunk], truncation=True, max_length=max_length)
+        encoded.extend({"input_ids": ids} for ids in batch["input_ids"])
+    return encoded
+
+
 @torch.no_grad()
 def encode_vanilla(model, tokenizer, texts, token_budget, device):
     """Encode texts through vanilla ModernBERT, return CLS embeddings."""
-    encoded = [tokenizer(t, truncation=True, max_length=8192) for t in tqdm(texts, desc="  Tokenizing")]
+    encoded = _tokenize_all(tokenizer, texts, max_length=8192)
     lengths = [len(e["input_ids"]) for e in encoded]
 
     sorted_indices = sorted(range(len(texts)), key=lambda i: lengths[i])
