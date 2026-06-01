@@ -1,27 +1,27 @@
 """
-Compare T5-encoder CLS representations of web-stats text against
-structured web-stats vectors (PCA'd to 90 % variance explained).
+Probe how well a FinancialBERT (T5-style) encoder's CLS embedding captures the
+contents of an SEC financial statement.
 
-Fits:
-  1. Linear regression   CLS → PCA(structured)
-  2. 1-layer MLP         CLS → PCA(structured)
+Each row of `flat_data.pt` (≈335k company-years) is rendered as an HTML table of
+(field name, value) pairs — field names humanised from CamelCase ("costOfRevenue"
+→ "Cost of Revenue"), values wrapped in <number> tags so the tokenizer encodes
+them as log-magnitude number tokens. The table is encoded through the frozen
+encoder; we then fit:
+  1. Ridge regression   CLS → PCA(structured financials)
+  2. 1-layer MLP         CLS → PCA(structured financials)
 
 Reports per-component and aggregate R² / Pearson correlation.
 
 Usage:
     source env/bin/activate
     python -m final_training_pipeline.cls_vs_structured \
-        --data mlm_data/documents.pt \
-        --encoder-checkpoint checkpoints/t5_cls/checkpoint_epoch5/full_model.pt \
-        --stats-dir cc_data/stats
+        --data "/Users/eloireynal/Documents/My projects/SEC prediction/flat_data.pt" \
+        --encoder-checkpoint checkpoints/t5_cls/checkpoint_epoch5/full_model.pt
 """
 import argparse
-import json
 import os
-import re
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -32,114 +32,44 @@ from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from split_utils import split_documents
+from financial_bert import FinancialBertTokenizer
 from final_training_pipeline.web_stats_model import build_web_stats_predictor
-from final_training_pipeline.train_web_stats import (
-    find_marker, extract_web_stats_chunk, WEB_STATS_MARKER,
+from final_training_pipeline.sec_table_data import (
+    load_flat_data, build_target_matrix, humanize, render_table_financialbert,
 )
 from chunk_utils import pad_and_collate, get_token_info
 
 PRETRAINED_ID = "answerdotai/ModernBERT-base"
 
-NUMERIC_FEATURES = [
-    "table_element_count", "meta_tag_count", "stylesheet_count",
-    "total_node_count", "button_count", "video_count",
-    "open_graph_tag_count", "canvas_count", "footer_link_count",
-    "inline_style_count", "inner_html_length", "total_element_count",
-    "list_element_count", "total_script_byte_size", "aria_attribute_count",
-    "media_query_count", "iframe_count", "inner_text_length",
-    "inline_script_count", "total_css_byte_size", "external_script_count",
-    "form_count", "role_attribute_count", "nav_link_count",
-    "document_byte_size", "css_rule_count", "input_count",
-    "total_link_count", "tabindex_count", "svg_count", "image_count",
-    "json_ld_type_count", "heading_count", "max_dom_depth",
-    "nav_depth_levels", "max_children_count", "std_dom_depth",
-    "mean_dom_depth", "tag_entropy", "html_to_text_ratio",
-    "mean_children_count", "canonical_tag_present", "has_json_ld",
-    "semantic_tag_ratio", "interactive_density", "unique_external_domains",
-    "alt_text_coverage", "internal_link_ratio", "total_image_byte_size",
-    "image_to_doc_size_ratio", "unique_tag_count",
-]
 
+# ── Build chunks from SEC rows ───────────────────────────────────────────────
 
-# ── Domain mappings ──────────────────────────────────────────────────────────
-
-def load_id_to_domain(path: str) -> dict[str, str]:
-    """Load pre-computed company_id → domain mapping from JSON."""
-    return json.loads(Path(path).read_text())
-
-
-def extract_company_id(filename: str) -> str | None:
-    if filename.endswith(".txt"):
-        return None
-    m = re.search(r"_(\d{6,8})_\d{8}", filename)
-    if m:
-        return m.group(1)
-    m = re.match(r"^(\d+)_", filename)
-    return m.group(1) if m else None
-
-
-# ── Load structured stats vector for a domain ───────────────────────────────
-
-def load_structured_vector(stats_dir: Path, domain: str) -> np.ndarray | None:
-    fpath = stats_dir / f"{domain}.json"
-    if not fpath.exists():
-        return None
-    try:
-        stats = json.loads(fpath.read_text())
-    except Exception:
-        return None
-    row = []
-    for feat in NUMERIC_FEATURES:
-        val = stats.get(feat)
-        if val is None or val is False:
-            row.append(0.0)
-        elif val is True:
-            row.append(1.0)
-        else:
-            row.append(float(val))
-    return np.array(row, dtype=np.float32)
-
-
-# ── Build matched dataset ────────────────────────────────────────────────────
-
-def build_matched_dataset(documents, id_to_domain, stats_dir, cls_id, sep_id):
-    """Return (web_stats_chunks, structured_vectors) for matched documents."""
+def build_chunks(data, indices, fields, labels, idx_to_currency, tokenizer,
+                 max_length, render):
+    """Render each selected row as an HTML table and tokenize it into a chunk."""
     chunks = []
-    structured = []
-    n_no_id = 0
-    n_no_domain = 0
-    n_no_stats_marker = 0
-    n_no_stats_file = 0
+    for i in tqdm(indices, desc="  Tokenizing", unit="row"):
+        html = render(data[i], fields, labels, idx_to_currency)
+        enc = tokenizer(html, padding=False, truncation=True,
+                        max_length=max_length, return_tensors=None)
+        ids = enc["input_ids"][0]
+        chunks.append({
+            "input_ids": torch.tensor(ids, dtype=torch.long),
+            "is_number_mask": torch.tensor(enc["is_number_mask"][0], dtype=torch.bool),
+            "number_values": torch.tensor(enc["number_values"][0], dtype=torch.float32),
+            "seq_length": len(ids),
+        })
+    return chunks
 
-    for doc in documents:
-        company_id = extract_company_id(doc["source_file"])
-        if company_id is None:
-            n_no_id += 1
-            continue
-        domain = id_to_domain.get(company_id)
-        if domain is None:
-            n_no_domain += 1
-            continue
 
-        pos = find_marker(doc["input_ids"], WEB_STATS_MARKER)
-        if pos < 0:
-            n_no_stats_marker += 1
-            continue
-
-        vec = load_structured_vector(stats_dir, domain)
-        if vec is None:
-            n_no_stats_file += 1
-            continue
-
-        chunk = extract_web_stats_chunk(doc, pos, cls_id, sep_id)
-        chunks.append(chunk)
-        structured.append(vec)
-
-    print(f"  Matched: {len(chunks)} documents")
-    print(f"  Skipped: {n_no_id} no company_id, {n_no_domain} no domain, "
-          f"{n_no_stats_marker} no stats marker, {n_no_stats_file} no stats file")
-    return chunks, np.array(structured, dtype=np.float32)
+def split_indices(n, val_ratio, max_samples=None, seed=42):
+    """Deterministic random train/val split over row indices."""
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n)
+    if max_samples is not None and max_samples < n:
+        perm = perm[:max_samples]
+    n_val = int(len(perm) * val_ratio)
+    return perm[n_val:], perm[:n_val]
 
 
 # ── Batching & encoding (order-preserving) ──────────────────────────────────
@@ -300,60 +230,49 @@ def train_mlp(X_train, Y_train, X_val, Y_val, hidden_dims, dropout=0.1,
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data", required=True, help="Path to documents.pt")
+    parser.add_argument("--data", required=True, help="Path to flat_data.pt")
     parser.add_argument("--encoder-checkpoint", required=True,
                         help="Path to T5-style checkpoint (full_model.pt)")
-    parser.add_argument("--stats-dir", required=True,
-                        help="Directory of <domain>.json stats files")
-    parser.add_argument("--id-to-domain", required=True,
-                        help="Pre-computed company_id→domain JSON mapping")
     parser.add_argument("--token-budget", type=int, default=32768)
+    parser.add_argument("--max-length", type=int, default=8192)
     parser.add_argument("--pca-variance", type=float, default=0.90,
                         help="Cumulative variance explained for PCA (default: 0.90)")
     parser.add_argument("--val-ratio", type=float, default=0.1)
+    parser.add_argument("--max-samples", type=int, default=None,
+                        help="Cap number of rows used (default: all ≈335k)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    # --- ID-to-domain mapping ---
-    print(f"\nLoading company_id → domain mapping from {args.id_to_domain}...")
-    id_to_domain = load_id_to_domain(args.id_to_domain)
-    print(f"  {len(id_to_domain)} mappings")
-
-    # --- Load documents ---
-    print(f"\nLoading documents from {args.data}...")
+    # --- Load SEC data ---
+    print(f"\nLoading SEC financials from {args.data}...")
     t0 = time.time()
-    documents = torch.load(args.data, map_location="cpu", weights_only=False)
-    print(f"  {len(documents)} documents ({time.time() - t0:.1f}s)")
+    fields, data, idx_to_currency = load_flat_data(args.data)
+    labels = [humanize(f) for f in fields]
+    structured, feature_names = build_target_matrix(data, fields)
+    print(f"  {data.shape[0]} rows × {data.shape[1]} fields "
+          f"({len(feature_names)} numeric target features) ({time.time() - t0:.1f}s)")
 
-    train_docs, val_docs = split_documents(documents, args.val_ratio)
-    del documents
-    print(f"  Split: {len(train_docs)} train, {len(val_docs)} val")
+    train_idx, val_idx = split_indices(
+        data.shape[0], args.val_ratio, args.max_samples)
+    print(f"  Split: {len(train_idx)} train, {len(val_idx)} val")
 
-    token_info = get_token_info(PRETRAINED_ID)
-    cls_id = token_info["cls_id"]
-    sep_id = token_info["sep_id"]
+    train_structured = structured[train_idx]
+    val_structured = structured[val_idx]
 
-    stats_dir = Path(args.stats_dir)
+    # --- Build encoder ---
+    print("\nBuilding encoder...")
+    tokenizer = FinancialBertTokenizer(PRETRAINED_ID)
+    predictor = build_web_stats_predictor(args.encoder_checkpoint, device).to(device)
 
-    # --- Build matched datasets ---
-    print("\nBuilding matched dataset (train)...")
-    train_chunks, train_structured = build_matched_dataset(
-        train_docs, id_to_domain, stats_dir, cls_id, sep_id)
-    print("\nBuilding matched dataset (val)...")
-    val_chunks, val_structured = build_matched_dataset(
-        val_docs, id_to_domain, stats_dir, cls_id, sep_id)
-    del train_docs, val_docs
-
-    if len(train_chunks) == 0 or len(val_chunks) == 0:
-        print("ERROR: No matched data.")
-        return
-
-    # --- Encode through T5 ---
-    print(f"\nBuilding encoder...")
-    predictor = build_web_stats_predictor(args.encoder_checkpoint, device)
-    predictor = predictor.to(device)
+    # --- Render + tokenize + encode ---
+    print("\nRendering & tokenizing train tables...")
+    train_chunks = build_chunks(data, train_idx, fields, labels, idx_to_currency,
+                                tokenizer, args.max_length, render_table_financialbert)
+    print("Rendering & tokenizing val tables...")
+    val_chunks = build_chunks(data, val_idx, fields, labels, idx_to_currency,
+                              tokenizer, args.max_length, render_table_financialbert)
 
     print("\nEncoding train set...")
     t0 = time.time()
@@ -379,7 +298,7 @@ def main():
     train_pca = pca.fit_transform(train_struct_norm)
     val_pca = pca.transform(val_struct_norm)
     n_components = pca.n_components_
-    print(f"\nPCA: {len(NUMERIC_FEATURES)} features → {n_components} components "
+    print(f"\nPCA: {len(feature_names)} features → {n_components} components "
           f"({pca.explained_variance_ratio_.sum():.2%} variance explained)")
 
     # --- Normalize CLS embeddings ---

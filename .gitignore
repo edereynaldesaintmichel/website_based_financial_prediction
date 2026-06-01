@@ -19,6 +19,7 @@ mlm_data
 doc_for_claude/deploy_aggregator_training.md
 cls_aggregator_training_pipeline/setup.sh
 final_training_pipeline/setup.sh
+final_training_pipeline/setup_cls_vs_structured.sh
 t5_style_training_pipeline/setup.sh
 mlm_training_pipeline/setup.sh
 companies_house_html_2021_cleaned_up.jsonl
