@@ -51,3 +51,16 @@ The last two commands regenerate the blind draw and check its checksum against t
 The host marker `transition130/test_kernel` enables a one-time test on the 5090. It scores the checkpoint EMA on the paired validation panel, then collects query, key and value tensors from a separate training example. The test subprocess has up to 52 seconds. The temporary sample is deleted as soon as it returns. The candidate changes only the backward pass of local attention at 2,048 positions. Both synthetic and real model inputs must pass the numerical, memory and timing checks in `results/ettin_kernel130/bench.py`. Gradient rounding may differ from PyTorch.
 
 The result is saved in the run directory as `kernel.json`. The trainer uses the existing FlashAttention implementation on rejection and also if no test was requested. The ordinary baseline runs after restoring every buffer and before training. Compare it with `before_kernel.json` for an additional consistency check. The first 1,000 updates after migration record CUDA timing per length. These timings cover the optimizer preparation and training graph only. Use the overall positions per second for the training loop including data loading.
+
+## Measurements at step 130,000
+
+On the RTX 5090 the [pre-benchmark scores](before_kernel.json) matched the [restored EMA baseline](baseline.json) exactly, including every target count.
+
+| Context | Text | Numeric | Combined | Likely quantities only |
+|---:|---:|---:|---:|---:|
+| 2,048 | 0.44149 | 1.25152 | 1.69301 | 1.40785 |
+| 7,999 | 0.40690 | 1.19357 | 1.60047 | 1.33224 |
+
+The same model scored 0.09254 lower with the longer view. The two lengths test access to context at evaluation time. Isolating the benefit of changing the training recipe would require an unchanged control run.
+
+The [guarded benchmark](kernel.json) measured 710.34 µs for the reference and 527.39 µs for the candidate per local attention backward call on real EMA inputs with random output gradients. The candidate won nine of nine timed rounds on both real and synthetic inputs. The incremental peak allocation fell from 281.75 to 169.75 MiB. Forward values matched exactly. The largest relative L2 error over the three gradients on the real input was 0.0000466. The 25.8% time reduction applies only to this operation.
