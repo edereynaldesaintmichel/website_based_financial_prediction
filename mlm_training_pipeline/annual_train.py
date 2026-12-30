@@ -465,15 +465,27 @@ def train(opts, data, schedule, cache, dev, dest, *, continuation=None, focus=No
         pools = focus.calibrate(initial, cache, args)
     # Activation lifetime is an execution choice, outside the recovery signature.
     fp8_tail = getattr(opts, "fp8_tail", 0)
-    graphs = capture_steps(
-        net,
-        opt,
-        args,
-        pools,
-        detailed=True,
-        mode="fp8" if fp8 else "optimized",
-        fp8_tail=fp8_tail,
-    )
+    enabled = False
+    if focus is not None and getattr(opts, "kernel_probe", False):
+        from results.ettin_transition.kernel_gate import select_kernel
+
+        enabled = select_kernel(net, opt, ema, pools, focus, dest)
+    try:
+        graphs = capture_steps(
+            net,
+            opt,
+            args,
+            pools,
+            detailed=True,
+            mode="fp8" if fp8 else "optimized",
+            fp8_tail=fp8_tail,
+        )
+    except Exception:
+        if enabled:
+            from results.ettin_transition.kernel_gate import retry_reference
+
+            retry_reference(dest)
+        raise
     if fp8:
         assert sum("g" in getattr(m, "scales_x", {}) for m in net.modules()) == 112
         assert all(f is None for _, _, _, f in opt.muonh)
@@ -519,6 +531,7 @@ def train(opts, data, schedule, cache, dev, dest, *, continuation=None, focus=No
     if opts.resume:
         log(
             resumed=True,
+            local_2048_kernel=enabled,
             lr_body=args.lr,
             lr_number=args.number_lr,
             lr_muonh=args.muonh,
@@ -564,9 +577,13 @@ def train(opts, data, schedule, cache, dev, dest, *, continuation=None, focus=No
             else:
                 focus.gather(pool, cache, offsets, i)
             positions += len(offsets) * pool.length
+            if focus is not None:
+                focus.start_timer(i)
             opt.prepare(i)
             graph, stats = graphs[len(offsets)]
             graph.replay()
+            if focus is not None:
+                focus.end_timer()
             recent.append(stats.clone())
             if monitor is not None:
                 samples.append(monitor.clone())

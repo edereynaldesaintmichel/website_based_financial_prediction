@@ -68,6 +68,8 @@ class Focus:
         self.stages = list(windows.load(plan, ROOT / "windows"))
         self.packs = {w: validation.panel(PANEL, w) for w in validation.LENGTHS}
         self.rows = []
+        self.timers = []
+        self.measuring = False
 
     def calibrate(self, initial, cache, args):
         pools = {}
@@ -79,6 +81,22 @@ class Focus:
     def gather(self, pool, cache, offsets, index):
         counts = pool.stage(cache, offsets, index)
         self.rows.append((pool.length, *counts))
+
+    def start_timer(self, index):
+        # Time the first 1,000 updates only. Use the existing logging sync.
+        self.measuring = index < self.cutoff + 1000
+        if self.measuring:
+            self.timers.append(
+                (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+            )
+            self.timers[-1][0].record()
+
+    def end_timer(self):
+        if self.measuring:
+            self.timers[-1][1].record()
 
     def interval(self, records):
         meta = np.asarray(self.rows)
@@ -98,6 +116,16 @@ class Focus:
                 nt=int(nt.sum()),
                 nm=int(nm.sum()),
             )
+        if getattr(self, "timers", None):
+            times = np.asarray([a.elapsed_time(b) for a, b in self.timers])
+            for length in np.unique(meta[:, 0]):
+                values = times[meta[: len(times), 0] == length]
+                if len(values):
+                    contexts[str(length)].update(
+                        graph_ms=float(values.mean()),
+                        graph_median_ms=float(np.median(values)),
+                    )
+            self.timers.clear()
         self.rows.clear()
         _, blocked, preferred, inactive, _ = meta.sum(0).tolist()
         return dict(
@@ -216,6 +244,7 @@ def main():
     else:
         assert start == CUTOFF
         path.write_text(json.dumps(plan, indent=2))
+    opts.kernel_probe = (ROOT / "test_kernel").is_file()
     train.train(opts, data, plan, cache, None, DEST, focus=focus)
 
 

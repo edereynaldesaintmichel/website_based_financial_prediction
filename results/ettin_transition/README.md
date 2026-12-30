@@ -45,3 +45,9 @@ python -m results.ettin_transition.score
 ```
 
 The last two commands regenerate the blind draw and check its checksum against the labels. The input text and the vocabulary lookup stay local. The preflight and data checks use only the CPU. Training requires the explicit `--execute` flag and a valid recovery checkpoint.
+
+## Optional 2,048-token attention test
+
+The host marker `transition130/test_kernel` enables a one-time test on the 5090. It scores the checkpoint EMA on the paired validation panel, then collects query, key and value tensors from a separate training example. The test subprocess has up to 52 seconds. The temporary sample is deleted as soon as it returns. The candidate changes only the backward pass of local attention at 2,048 positions. Both synthetic and real model inputs must pass the numerical, memory and timing checks in `results/ettin_kernel130/bench.py`. Gradient rounding may differ from PyTorch.
+
+The result is saved in the run directory as `kernel.json`. The trainer uses the existing FlashAttention implementation on rejection and also if no test was requested. The ordinary baseline runs after restoring every buffer and before training. Compare it with `before_kernel.json` for an additional consistency check. The first 1,000 updates after migration record CUDA timing per length. These timings cover the optimizer preparation and training graph only. Use the overall positions per second for the training loop including data loading.
