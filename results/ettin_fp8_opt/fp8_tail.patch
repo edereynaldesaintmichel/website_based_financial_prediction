@@ -1,0 +1,155 @@
+--- a/mlm_training_pipeline/annual_engine.py
++++ b/mlm_training_pipeline/annual_engine.py
+@@ -61,10 +61,33 @@
+     return checkpoint(fn, *inputs, use_reentrant=True, preserve_rng_state=False)
+ 
+ 
+-def encode(net, ids, values, numbers, *, mode="optimized", group=4):
++def _groups(x, y, *, layers, rope, extra, mode, group, fp8_tail):
++    """Checkpoint the prefix first. The retained suffix is freed before replay."""
++    stop = len(layers) - 1
++    if type(group) is not int or group <= 0:
++        raise ValueError("Checkpoint group size must be a positive integer")
++    if type(fp8_tail) is not int or not 0 <= fp8_tail <= stop:
++        raise ValueError(f"Expected 0 to {stop} retained FP8 segments")
++    if fp8_tail and mode != "fp8":
++        raise ValueError("Retained segments require full FP8 mode")
++    common = {"layers": layers, "rope": rope, "extra": extra}
++    if mode == "fp8":
++        common["nv4"] = None
++    split = stop - fp8_tail
++    for i in range(0, split, group):
++        fn = partial(_group, **common, start=i, stop=min(i + group, split))
++        x, y = _checkpoint(fn, x, y)
++    if fp8_tail:
++        x, y = _group(x, y, **common, start=split, stop=stop)
++    return x, y
++
++
++def encode(net, ids, values, numbers, *, mode="optimized", group=4, fp8_tail=0):
+     from mlm_training_pipeline.fast_nv4 import require_native
+ 
+     if mode != "fp8":
++        if fp8_tail:
++            raise ValueError("Retained segments require full FP8 mode")
+         require_native(ids.device)
+     m = net.modernbert
+     layers = m.layers
+@@ -89,12 +112,9 @@
+         y = _attend(first, qkv, extra)
+         del normalized, qkv
+         if mode in ("group", "fp8"):
+-            if mode == "fp8":
+-                common["nv4"] = None
+-            stop = len(layers) - 1
+-            for i in range(0, stop, group):
+-                fn = partial(_group, **common, start=i, stop=min(i + group, stop))
+-                x, y = _checkpoint(fn, x, y)
++            x, y = _groups(
++                x, y, **common, mode=mode, group=group, fp8_tail=fp8_tail
++            )
+         elif mode == "direct":
+             x, y = _group(x, y, **common, start=0, stop=len(layers) - 1)
+         else:
+@@ -105,10 +125,10 @@
+     return m.final_norm(x[:, :-extra] if extra else x)
+ 
+ 
+-def totals(net, batch, *, mode="optimized", group=4):
++def totals(net, batch, *, mode="optimized", group=4, fp8_tail=0):
+     """Full-batch training equivalent of fast_model.totals for nv4-fused."""
+     ids, values, numbers, pos, text, target, tm, nm = batch
+-    x = encode(net, ids, values, numbers, mode=mode, group=group)
++    x = encode(net, ids, values, numbers, mode=mode, group=group, fp8_tail=fp8_tail)
+     hidden = x.gather(1, pos.unsqueeze(-1).expand(-1, -1, x.size(-1)))
+     logits = net.lm_head(hidden)
+     ce = CrossEntropySum.apply(logits, torch.where(tm, text, -100).contiguous())
+--- a/mlm_training_pipeline/annual_train.py
++++ b/mlm_training_pipeline/annual_train.py
+@@ -178,7 +178,9 @@
+             self.busy = True
+ 
+ 
+-def training_update(net, opt, args, pool, *, mode="optimized", group=4, detailed=False):
++def training_update(
++    net, opt, args, pool, *, mode="optimized", group=4, detailed=False, fp8_tail=0
++):
+     """One full-size corruption and one globally normalized, clipped update."""
+     from mlm_training_pipeline.annual_engine import totals
+     from mlm_training_pipeline.fast_model import objective
+@@ -187,7 +189,10 @@
+     batch = training_batch(pool, pool.start, args.rate, args.hide)
+     with torch.autocast("cuda", torch.bfloat16):
+         direct = mode == "optimized" and getattr(args, "direct_geglu", False)
+-        sums = totals(net, batch, mode="direct_geglu" if direct else mode, group=group)
++        sums = totals(
++            net, batch, mode="direct_geglu" if direct else mode, group=group,
++            fp8_tail=fp8_tail,
++        )
+         loss = objective(sums)
+     loss.backward()
+     if mode in ("optimized", "fp8"):
+@@ -201,7 +206,8 @@
+ 
+ 
+ def capture_steps(
+-    net, opt, args, pools, *, mode="optimized", group=4, trace=None, detailed=False
++    net, opt, args, pools, *, mode="optimized", group=4, trace=None, detailed=False,
++    fp8_tail=0,
+ ):
+     """Warm both shapes before capturing. Keep the states outside shared scratch."""
+ 
+@@ -210,7 +216,8 @@
+     # result vector to caller-owned storage before any subsequent replay.
+     def update(pool):
+         return training_update(
+-            net, opt, args, pool, mode=mode, group=group, detailed=detailed
++            net, opt, args, pool, mode=mode, group=group, detailed=detailed,
++            fp8_tail=fp8_tail,
+         )
+ 
+     if mode in ("optimized", "serial"):
+@@ -421,14 +428,18 @@
+             continue
+         pool = pools[batch] = BatchBuffer(width, "cuda")
+         pool.gather(cache, calibration_starts(initial, width, args.seed))
++    # Activation lifetime is an execution choice, outside the recovery signature.
++    fp8_tail = getattr(opts, "fp8_tail", 0)
+     graphs = capture_steps(
+-        net, opt, args, pools, detailed=True, mode="fp8" if fp8 else "optimized"
++        net, opt, args, pools, detailed=True, mode="fp8" if fp8 else "optimized",
++        fp8_tail=fp8_tail,
+     )
+     if fp8:
+         assert sum("g" in getattr(m, "scales_x", {}) for m in net.modules()) == 112
+         assert all(f is None for _, _, _, f in opt.muonh)
+         print(
+-            "Captured FP8 projections=112 GeGLU dynamic=28 MuonH=115 BiRes=0",
++            "Captured FP8 projections=112 GeGLU dynamic=28 MuonH=115 BiRes=0"
++            f" retained_segments={fp8_tail}",
+             flush=True,
+         )
+     torch.manual_seed(args.seed + 123)
+--- a/mlm_training_pipeline/annual_fp8.py
++++ b/mlm_training_pipeline/annual_fp8.py
+@@ -41,6 +41,11 @@
+     p = argparse.ArgumentParser()
+     p.add_argument("--execute", action="store_true")
+     p.add_argument("--resume", action="store_true")
++    p.add_argument(
++        "--fp8-tail", type=int, default=0, choices=range(28), metavar="N",
++        help="Retain N final encoder segments instead of replaying them (0-27)."
++        " Memory cost is about 0.85 GiB per segment. Default 0.",
++    )
+     p.set_defaults(
+         run="ettin_fp8",
+         data=Path("training_data/sec_corpus"),
+@@ -66,7 +71,7 @@
+         dev = dict(zip(d["cik"], zip(d["ids"], d["numbers"], strict=True), strict=True))
+     assert len(dev) == 124 and set(dev) == set(data.dev)
+     args = t.annual_recipe(opts, schedule)[0]
+-    print(schedule["totals"], vars(args), flush=True)
++    print(schedule["totals"], vars(args), "fp8_tail", opts.fp8_tail, flush=True)
+     if not opts.execute:
+         return
+     dest = Path("runs") / opts.run
